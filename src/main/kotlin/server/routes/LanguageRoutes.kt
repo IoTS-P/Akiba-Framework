@@ -3,10 +3,12 @@ package org.iotsplab.akiba.server.routes
 import ghidra.program.util.DefaultLanguageService
 import org.iotsplab.akiba.managers.ProgramManager
 import org.iotsplab.akiba.managers.WorkspaceManager
+import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.call
 import io.ktor.server.response.respond
+import io.ktor.server.response.respondText
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
 import org.apache.logging.log4j.LogManager
@@ -71,11 +73,16 @@ fun Route.languageRoutes() {
                 mapOf("error" to "Could not read the language catalogue: ${e.message}"),
             )
         }
+        // Written out by hand rather than left to content negotiation: the payload is
+        // large, and a reply whose shape surprises the browser is worth logging with
+        // its own size rather than guessing at it later.
+        val json = com.fasterxml.jackson.module.kotlin.jacksonObjectMapper()
+            .writeValueAsString(mapOf("languages" to languages))
         languageLog.info(
-            "[languages] answered {} entries (processor={}, q={}, limit={})",
-            languages.size, processor ?: "-", query ?: "-", limit
+            "[languages] answered {} entries, {} chars (processor={}, q={}, limit={})",
+            languages.size, json.length, processor ?: "-", query ?: "-", limit
         )
-        call.respond(mapOf("languages" to languages))
+        call.respondText(json, ContentType.Application.Json)
     }
 
     /** The formats a re-import can force, i.e. the loaders this build carries. */
