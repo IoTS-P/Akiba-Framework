@@ -418,7 +418,10 @@ fun RunScriptTool(parent: AkibaModule, agentDbClient: AgentDatabaseClient): Tool
         } catch (e: Exception) {
             swallowedLog.warn("execute: {}", e.message)
         }
-        "Error: script compilation failed: ${e.message}\nThe source is saved at $savedRelative — edit it there and re-run with scriptPath."
+        // The compiler reports positions in the throwaway copy; the agent's file is the
+        // one it saved, so the message names that instead.
+        val report = e.message.orEmpty().replace("$className.kt", savedRelative)
+        "Error: script compilation failed: $report\nThe source is saved at $savedRelative — edit it there and re-run with scriptPath."
     } catch (e: IllegalStateException) {
         val errorMsg = "Instantiation error: ${e.message}"
         try {

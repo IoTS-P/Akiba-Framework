@@ -34,6 +34,13 @@ class CompilationException(message: String) : Exception(message)
  * [CompiledScript] holds **all** class files the compiler produced (main class
  * plus inner classes / lambdas), keyed by binary class name.
  */
+/** How many lines of compiler output are worth reading. */
+private const val MAX_REPORT_LINES = 10
+
+/** Complaints about the compiler's own installation, not about the script. */
+private val installerNoise =
+    Regex("""^warning: unable to find \S+ in the Kotlin home directory.*$""")
+
 object ScriptCompiler {
 
     /** Loaded `org.jetbrains.kotlin.cli.jvm.K2JVMCompiler` class, if available. */
@@ -134,9 +141,10 @@ object ScriptCompiler {
 
             val (ok, diagnostics) = invokeKotlinCompiler(args)
             if (!ok) {
+                val report = cleanDiagnostics(diagnostics, tempDir.toString())
                 throw CompilationException(
                     "Kotlin compilation failed for class '$className'" +
-                        if (diagnostics.isNotBlank()) ":\n$diagnostics" else ""
+                        if (report.isNotBlank()) ":\n$report" else ""
                 )
             }
 
@@ -172,6 +180,33 @@ object ScriptCompiler {
                 out[binaryName] = file.readBytes()
             }
         }
+    }
+
+    /**
+     * The compiler's report, minus what the reader cannot act on.
+     *
+     * Three things get in the way of the one line that matters: the compiler announces
+     * every failed lookup of its own installation (`unable to find kotlin-stdlib.jar in
+     * the Kotlin home directory`) on each run, it names the throwaway directory the
+     * source was written to, and a long file can produce the same error dozens of times.
+     * What is left is `Probe.kt:12:5: error: ...` — a position the caller can map back
+     * to the file it saved.
+     */
+    internal fun cleanDiagnostics(raw: String, tempDir: String): String {
+        val lines = raw.lines()
+            .map { it.replace("$tempDir/", "").replace(tempDir, "") }
+            .filterNot { installerNoise.matches(it.trim()) }
+            .map { it.trimEnd() }
+            .filter { it.isNotBlank() }
+
+        val counts = LinkedHashMap<String, Int>()
+        for (line in lines) counts[line] = (counts[line] ?: 0) + 1
+        val deduped = counts.map { (line, times) -> if (times > 1) "$line   (x$times)" else line }
+
+        if (deduped.size <= MAX_REPORT_LINES) return deduped.joinToString("\n")
+        val omitted = deduped.size - MAX_REPORT_LINES
+        return deduped.take(MAX_REPORT_LINES).joinToString("\n") +
+            "\n… $omitted more line(s) omitted"
     }
 
     /**
