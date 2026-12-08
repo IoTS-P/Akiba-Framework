@@ -50,8 +50,8 @@ fun ManageProgramTool(parent: AgentModule): Tool = Tool(
         appendLine("             compiler; the program id and workspace are kept, annotations are not")
         appendLine("  import   — add a binary from the file library to the project")
         appendLine("Cross-project moves are not offered: the user does those in the Projects sidebar.")
-        appendLine("reimport and delete refuse the program this conversation currently has open;")
-        appendLine("switch program first, or use the Projects sidebar.")
+        appendLine("reimport and delete close this turn's handle on the program if it is the one open,")
+        appendLine("and the result says so: analyse again only after the user sends a new message.")
     },
     parameters = listOf(
         ToolParameter(
@@ -246,24 +246,33 @@ private suspend fun renameProgram(parent: AgentModule, args: Map<String, Any?>):
 private suspend fun deleteProgram(parent: AgentModule, args: Map<String, Any?>): String {
     val project = projectOf(parent, args) ?: return failure("No project given and this conversation has none")
     val path = programPath(args) ?: return failure("'path' is required")
-    if (inUse(project, path)) return inUseMessage(path)
 
     if (!confirm(parent, "program_delete", "delete $project:$path", "Its workspace and analysis go with it.", path)) {
         return failure("The user declined the deletion.")
     }
+    val detached = detachIfOpen(project, path)
     val removedWorkspace = withContext(Dispatchers.IO) {
-        ProjectPrograms.deleteEntry(project, projectsRoot(), path)
-        ProgramWorkspace.delete(ConfigManager.mainConf.workspaceRoot, project, path)
+        try {
+            ProjectPrograms.deleteEntry(project, projectsRoot(), path)
+            ProgramWorkspace.delete(ConfigManager.mainConf.workspaceRoot, project, path)
+        } finally {
+            reattach(project, detached)
+        }
     }
     return AkibaJson.mapper.writeValueAsString(
-        mapOf("success" to true, "project" to project, "path" to path, "workspaceRemoved" to removedWorkspace)
+        mapOf(
+            "success" to true,
+            "project" to project,
+            "path" to path,
+            "workspaceRemoved" to removedWorkspace,
+            "note" to detachedNote(detached, path),
+        )
     )
 }
 
 private suspend fun reimportProgram(parent: AgentModule, args: Map<String, Any?>): String {
     val project = projectOf(parent, args) ?: return failure("No project given and this conversation has none")
     val path = programPath(args) ?: return failure("'path' is required")
-    if (inUse(project, path)) return inUseMessage(path)
     val languageId = (args["languageId"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
     val compilerSpecId = (args["compilerSpecId"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
     val format = (args["format"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
@@ -277,16 +286,21 @@ private suspend fun reimportProgram(parent: AgentModule, args: Map<String, Any?>
         return failure("The user declined the re-import.")
     }
 
+    val detached = detachIfOpen(project, path)
     val outcome = withContext(Dispatchers.IO) {
-        ProjectPrograms.reimportProgram(
-            projectName = project,
-            projectDirectory = projectsRoot(),
-            path = path,
-            source = source,
-            languageId = languageId,
-            compilerSpecId = compilerSpecId,
-            format = format,
-        )
+        try {
+            ProjectPrograms.reimportProgram(
+                projectName = project,
+                projectDirectory = projectsRoot(),
+                path = path,
+                source = source,
+                languageId = languageId,
+                compilerSpecId = compilerSpecId,
+                format = format,
+            )
+        } finally {
+            reattach(project, detached)
+        }
     }
     recordMetadata(parent, binaryId, outcome)
     return AkibaJson.mapper.writeValueAsString(
@@ -298,6 +312,7 @@ private suspend fun reimportProgram(parent: AgentModule, args: Map<String, Any?>
             "languageId" to outcome.arch,
             "format" to outcome.executableFormat,
             "compilerSpecId" to outcome.compilerSpec,
+            "note" to detachedNote(detached, path),
         )
     )
 }
@@ -427,16 +442,41 @@ private suspend fun currentProgram(parent: AgentModule): String? {
         ?.takeIf { it.isNotBlank() }
 }
 
-/** Whether this process holds [path] open, which makes it untouchable. */
-private suspend fun inUse(project: String, path: String): Boolean =
-    withContext(Dispatchers.IO) { ProjectPrograms.isProgramOpen(project, projectsRoot(), path) }
+/**
+ * Close this turn's handle on [path] when it is the program being worked on.
+ *
+ * Ghidra refuses to delete or replace a domain file any handle still holds, and the
+ * worker always holds the program it is analysing — the very one a caller wants to
+ * rebuild. Releasing it is fine as long as the project is opened again afterwards and
+ * the caller is told that this turn's Program object is gone.
+ *
+ * @return true when a handle was released, so the project can be reopened afterwards
+ */
+private suspend fun detachIfOpen(project: String, path: String): Boolean = withContext(Dispatchers.IO) {
+    val open = ProjectPrograms.isProgramOpen(project, projectsRoot(), path)
+    if (open) WorkspaceManager.releaseActiveProject()
+    open
+}
 
-private fun inUseMessage(path: String): String = failure(
-    "'$path' is open in this conversation, and a program cannot be rebuilt or deleted while " +
-        "it is in use. Switch to another program first (manage_program open), or do it from " +
-        "the Projects sidebar. Do not copy the program and work on the copy instead: a copy " +
-        "is a different program, and its analysis does not belong to the original."
-)
+/** Open the project again, so the rest of the turn can still read it. */
+private suspend fun reattach(project: String, detached: Boolean) {
+    if (!detached) return
+    withContext(Dispatchers.IO) {
+        runCatching { WorkspaceManager.openOrCreateInteractiveProject(project, false, projectsRoot()) }
+    }
+}
+
+/**
+ * What the caller should do next.
+ *
+ * Reopening the project gives a new Program object; the one this turn's tools hold is
+ * closed. Continuing to analyse it would fail or, worse, silently act on the old state.
+ */
+private fun detachedNote(detached: Boolean, path: String): String? =
+    if (!detached) null else
+        "The program was in use by this conversation, so its handle was closed to rebuild it. " +
+            "Ask the user to send the next message before analysing '$path' again — this turn " +
+            "no longer holds it."
 
 private fun programPath(args: Map<String, Any?>): String? =
     (args["path"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
