@@ -1040,6 +1040,7 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
                 "target" to targetProject,
                 "program" to outcome.program,
                 "folder" to outcome.folder,
+                "alreadyPresent" to outcome.alreadyPresent,
             ))
         } catch (e: IllegalArgumentException) {
             call.respond(HttpStatusCode.BadRequest, mapOf("error" to (e.message ?: "Import failed")))

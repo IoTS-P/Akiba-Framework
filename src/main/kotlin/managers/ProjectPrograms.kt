@@ -32,7 +32,13 @@ object ProjectPrograms {
     )
 
     /** @property programId identity written into the program's metadata. */
-    data class ImportOutcome(val program: String, val folder: String, val programId: String? = null)
+    data class ImportOutcome(
+        val program: String,
+        val folder: String,
+        val programId: String? = null,
+        /** The same binary was already in that folder; nothing was written. */
+        val alreadyPresent: Boolean = false,
+    )
 
     /**
      * Import a binary file into a folder of a project.
@@ -62,6 +68,18 @@ object ProjectPrograms {
             project = open(projectName, projectDirectory)
             val target = ensureFolder(project.projectData.rootFolder, folder)
             val name = asName?.takeIf { it.isNotBlank() } ?: source.fileName.toString()
+            if (target.getFile(name) != null) {
+                // Importing the same binary twice is not a conflict: the folder already
+                // holds what the caller wanted to put there. Only a different file taking
+                // the name is worth refusing.
+                val already = runCatching { project.openProgram(target.pathname, name, true) }.getOrNull()
+                val sameBinary = already != null && binaryId != null &&
+                    ProgramIdentity.readBinaryId(already) == binaryId
+                runCatching { already?.let { project.close(it) } }
+                if (sameBinary) {
+                    return ImportOutcome(name, target.pathname, alreadyPresent = true)
+                }
+            }
             require(target.getFile(name) == null && target.getFolder(name) == null) {
                 "'$name' already exists in ${target.pathname}"
             }
