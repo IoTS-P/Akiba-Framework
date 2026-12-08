@@ -111,6 +111,10 @@ class OpenAiFamilyAdapter(config: LLMConfig) : AbstractLangChainAdapter(config) 
             .modelName(config.modelName)
             .timeout(streamTimeout())
             .httpClientBuilder(httpClientBuilder())
+            // A reasoning model spends its first minute or two sending reasoning_content
+            // and no content at all. Without this, langchain4j drops those deltas, the
+            // engine looks silent, and a healthy turn is aborted as a stalled stream.
+            .returnThinking(true)
 
         effectiveBaseUrl?.let { streamBuilder.baseUrl(it) }
         config.temperature?.let { streamBuilder.temperature(it) }
