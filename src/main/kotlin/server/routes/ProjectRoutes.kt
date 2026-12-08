@@ -1041,6 +1041,8 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
 
             val originalName = binary.originalPath.substringAfterLast('/')
                 .ifBlank { binaryFile.fileName.toString() }
+            // The row remembers how this file was read last time (a re-import with a chosen
+            // language updates it), so the same file is not detected from scratch again.
             val outcome = ProjectPrograms.importProgram(
                 projectName = targetProject,
                 projectDirectory = call.currentUserGhidraProjectsRoot(),
@@ -1048,6 +1050,9 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
                 folder = req.folder,
                 asName = req.asName?.takeIf { it.isNotBlank() } ?: originalName,
                 binaryId = binaryId,
+                languageId = binary.arch?.takeIf { it.isNotBlank() },
+                compilerSpecId = binary.compilerSpec?.takeIf { it.isNotBlank() },
+                format = binary.format?.takeIf { it.isNotBlank() },
             )
             // What the loader decided is the authoritative metadata for the file:
             // record it on the binary so the Files page and the next import agree

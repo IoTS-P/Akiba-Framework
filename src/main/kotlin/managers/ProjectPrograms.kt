@@ -60,6 +60,12 @@ object ProjectPrograms {
      * @throws ProjectBusyException when the project is open elsewhere
      * @throws IllegalArgumentException when the file is missing or the name is taken
      */
+    /**
+     * @param languageId how the binary should be read, from its `binaries` row; null
+     *        lets Ghidra detect it, which is the only choice for a first import
+     * @param compilerSpecId compiler spec for that language, or null for its default
+     * @param format loader to use, or null for the one Ghidra picks
+     */
     fun importProgram(
         projectName: String,
         projectDirectory: Path,
@@ -67,6 +73,9 @@ object ProjectPrograms {
         folder: String = "",
         asName: String? = null,
         binaryId: Long? = null,
+        languageId: String? = null,
+        compilerSpecId: String? = null,
+        format: String? = null,
     ): ImportOutcome {
         require(Files.isRegularFile(source)) { "Binary file '${source.fileName}' is missing" }
         requireExists(projectDirectory, projectName)
@@ -93,8 +102,25 @@ object ProjectPrograms {
                 "'$name' already exists in ${target.pathname}"
             }
 
-            val program = ProgramManager.loadProgram(source, project)
-                ?: throw IllegalArgumentException("Ghidra could not import '${source.fileName}'")
+            // The binary's row is the record of how this file should be read, so it decides
+            // here when it has an opinion. A stale or wrong setting must not make the file
+            // unimportable, hence the fallback to detection just below.
+            val loader = format?.let { ProgramManager.loaderFor(it) }
+            val configured = !languageId.isNullOrBlank() || !compilerSpecId.isNullOrBlank() || loader != null
+            var program = ProgramManager.loadProgram(
+                source, project, languageId = languageId, compilerSpecId = compilerSpecId, loader = loader,
+            )
+            if (program == null && configured) {
+                logger.warn(
+                    "Import of '{}' as {}/{}/{} failed; retrying with detection",
+                    source.fileName, languageId, compilerSpecId, format,
+                )
+                program = ProgramManager.loadProgram(source, project)
+            }
+            program ?: throw IllegalArgumentException(
+                "Ghidra could not import '${source.fileName}'" +
+                    if (configured) " with the recorded settings, nor with detection" else ""
+            )
             var arch: String? = null
             var format: String? = null
             var compiler: String? = null
