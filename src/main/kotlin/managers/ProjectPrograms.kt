@@ -38,6 +38,15 @@ object ProjectPrograms {
         val programId: String? = null,
         /** The same binary was already in that folder; nothing was written. */
         val alreadyPresent: Boolean = false,
+        /**
+         * What Ghidra decided while importing, which is the only authoritative
+         * answer for a file whose headers do not name its toolchain: the language
+         * id becomes `arch`, [executableFormat] becomes `format`, and [compilerSpec]
+         * is the compiler spec the loader actually used.
+         */
+        val arch: String? = null,
+        val executableFormat: String? = null,
+        val compilerSpec: String? = null,
     )
 
     /**
@@ -86,6 +95,9 @@ object ProjectPrograms {
 
             val program = ProgramManager.loadProgram(source, project)
                 ?: throw IllegalArgumentException("Ghidra could not import '${source.fileName}'")
+            var arch: String? = null
+            var format: String? = null
+            var compiler: String? = null
             try {
                 // The loader leaves the program unsaved; naming it first keeps
                 // the program and its domain file in step.
@@ -98,6 +110,11 @@ object ProjectPrograms {
                     // The binary this came from is inherited by copies: they are other
                     // views of the same file, not different files.
                     if (binaryId != null && binaryId > 0) ProgramIdentity.setBinaryId(program, binaryId)
+                    // Read back what the loader chose: a firmware image often carries no
+                    // toolchain string, and this is the only place the answer is known.
+                    arch = runCatching { program.languageID.toString() }.getOrNull()
+                    format = runCatching { program.executableFormat }.getOrNull()
+                    compiler = runCatching { program.compiler }.getOrNull()
                 } finally {
                     program.endTransaction(txId, true)
                 }
@@ -109,7 +126,14 @@ object ProjectPrograms {
                 "Imported binary '{}' into project '{}' as '{}'",
                 source.fileName, projectName, name
             )
-            ImportOutcome(program = name, folder = target.pathname, programId = programId)
+            ImportOutcome(
+                program = name,
+                folder = target.pathname,
+                programId = programId,
+                arch = arch,
+                executableFormat = format,
+                compilerSpec = compiler,
+            )
         } finally {
             runCatching { project?.close() }
         }

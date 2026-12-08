@@ -78,6 +78,11 @@ class RecordsRepository(private val config: ServerDbConfig) {
         mapOf("id" to id, "tables" to tables)
     }
 
+    /** Several columns of one row; each value is validated exactly as [write] does. */
+    fun writeAll(instance: String, table: String, id: Long, values: Map<String, String>) {
+        values.forEach { (column, value) -> write(instance, table, id, column, value) }
+    }
+
     fun write(instance: String, table: String, id: Long, column: String, value: String) {
         require(identifier.matches(table)) { "Unsupported table name" }
         require(identifier.matches(column)) { "Unsupported column name" }

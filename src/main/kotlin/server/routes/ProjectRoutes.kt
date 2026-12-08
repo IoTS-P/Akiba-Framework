@@ -49,6 +49,8 @@ import org.iotsplab.akiba.managers.ProjectLock
 import org.iotsplab.akiba.managers.ProjectLockOwner
 import org.iotsplab.akiba.managers.ProgramWorkspace
 import org.iotsplab.akiba.managers.ProjectPrograms
+import org.iotsplab.akiba.server.db.RecordsRepository
+import org.iotsplab.akiba.server.db.ServerDatabase
 import org.iotsplab.akiba.managers.WorkspaceManager
 
 /** Where ignored failures are reported for this file. */
@@ -1036,11 +1038,19 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
                 asName = req.asName?.takeIf { it.isNotBlank() } ?: originalName,
                 binaryId = binaryId,
             )
+            // What the loader decided is the authoritative metadata for the file:
+            // record it on the binary so the Files page and the next import agree
+            // with the program that now exists.
+            recordDetectedMetadata(instance, binaryId, outcome)
+
             call.respond(mapOf(
                 "target" to targetProject,
                 "program" to outcome.program,
                 "folder" to outcome.folder,
                 "alreadyPresent" to outcome.alreadyPresent,
+                "arch" to outcome.arch,
+                "format" to outcome.executableFormat,
+                "compilerSpec" to outcome.compilerSpec,
             ))
         } catch (e: IllegalArgumentException) {
             call.respond(HttpStatusCode.BadRequest, mapOf("error" to (e.message ?: "Import failed")))
@@ -1786,3 +1796,28 @@ private fun safeZipSegment(value: String): String =
     value.replace(Regex("[^A-Za-z0-9._-]+"), "_").take(64).ifBlank { "unnamed" }
 
 private fun hex(offset: Long): String = "0x${offset.toString(16)}"
+
+private val importLog = LogManager.getLogger("ProjectRoutes")
+
+/**
+ * Copy what Ghidra decided at import into the `binaries` row.
+ *
+ * A firmware image rarely names its toolchain, so header detection cannot fill
+ * `compiler_spec`; the program that was just created knows the answer. A failure
+ * here is logged rather than raised — the import itself succeeded, and the
+ * metadata can be corrected from the Files page afterwards.
+ */
+private fun recordDetectedMetadata(instance: String, binaryId: Long, outcome: ProjectPrograms.ImportOutcome) {
+    if (outcome.alreadyPresent) return
+    val values = buildMap {
+        outcome.arch?.takeIf { it.isNotBlank() }?.let { put("arch", it) }
+        outcome.executableFormat?.takeIf { it.isNotBlank() }?.let { put("format", it) }
+        outcome.compilerSpec?.takeIf { it.isNotBlank() }?.let { put("compiler_spec", it) }
+    }
+    if (values.isEmpty()) return
+    runCatching {
+        RecordsRepository(ServerDatabase.config).writeAll(instance, "binaries", binaryId, values)
+    }.onFailure {
+        importLog.warn("[import] could not record metadata for binary #$binaryId: ${it.message}")
+    }
+}
