@@ -293,6 +293,7 @@ class LlmTransport(
         // streaming producer is never back-pressured by a slow daemon write.
 
         var firstChunkLogged = false
+        var thinkingLogged = false
         try {
             client.chatStream(
                 systemPrompt = systemPrompt,
@@ -312,6 +313,25 @@ class LlmTransport(
                             byteCount = progress.byteCount,
                             done = true,
                             error = null,
+                        )
+                    }
+                } else if (chunk.isThinking) {
+                    if (thinkingLogged.not()) {
+                        thinkingLogged = true
+                        logger.info("[StreamingDiag] thinking chunk received (session=$sessionId, first=${chunk.delta.length} chars)")
+                    }
+                    // Reasoning is shown while it happens: a thinking model can spend
+                    // minutes there, and a silent screen reads as a dead turn.  It must
+                    // not enter the answer buffer or the tool-call parser.
+                    if (sessionId != null) {
+                        StreamingChunkPusher.publish(
+                            sessionId = sessionId,
+                            delta = chunk.delta,
+                            chunkCount = 0,
+                            byteCount = 0,
+                            done = false,
+                            error = null,
+                            kind = org.iotsplab.akiba.llm.agent.stream.StreamChunkBus.KIND_THINKING,
                         )
                     }
                 } else {

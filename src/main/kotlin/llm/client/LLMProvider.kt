@@ -166,6 +166,14 @@ data class ChatChunk(
     /** True if this is the final chunk. */
     val isComplete: Boolean = false,
 
+    /**
+     * True when [delta] is the model's reasoning rather than its answer.
+     *
+     * Reasoning models stream minutes of it before the first answer token; it is worth
+     * showing, but it is never part of the message and never parsed for tool calls.
+     */
+    val isThinking: Boolean = false,
+
     /** Token usage (typically available only in the final chunk). */
     val tokenUsage: TokenUsage? = null,
 

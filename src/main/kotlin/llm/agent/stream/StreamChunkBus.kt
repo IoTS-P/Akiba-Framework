@@ -19,6 +19,9 @@ object StreamChunkBus {
 
     /** Answer text. */
     const val KIND_TEXT = "text"
+
+    /** The model's reasoning, shown as it happens and never stored as the answer. */
+    const val KIND_THINKING = "thinking"
     /** A tool call started; `delta` carries its JSON description. */
     const val KIND_TOOL_START = "tool_start"
     /** That tool call finished; `delta` carries its JSON result summary. */
@@ -110,7 +113,7 @@ object StreamChunkBus {
                 // sight.  The client matches start and end by id, so a late end is fine.
                 hist.generation++
                 hist.generationExplicit = chunk.newGeneration
-                hist.chunks.removeAll { it.kind == KIND_TEXT }
+                hist.chunks.removeAll { it.kind == KIND_TEXT || it.kind == KIND_THINKING }
                 hist.done = false
                 hist.error = null
                 hist.maxDeltaCount = 0

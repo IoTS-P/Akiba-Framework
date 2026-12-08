@@ -54,6 +54,14 @@ class LLMTimeoutException(message: String) : RuntimeException(message)
 const val LLM_ATTEMPT_TIMEOUT_MS: Long = 30_000L
 
 /**
+ * Marks a queued delta as reasoning rather than answer text.
+ *
+ * The bridge channel carries plain strings, so the two kinds of delta travel the same
+ * pipe; the prefix keeps them apart without widening the channel type.
+ */
+private const val THINKING_MARK = "\u0000akiba:thinking\u0000"
+
+/**
  * Base class for all langchain4j-backed [AkibaLLMClient] implementations.
  *
  * Subclasses initialise [chatModel] and [streamingModel] (passing
@@ -230,7 +238,7 @@ abstract class AbstractLangChainAdapter(
             while (true) {
                 val rest = chunkChannel.tryReceive().getOrNull() ?: break
                 if (rest != terminalSentinel) {
-                    emit(ChatChunk(delta = rest, isComplete = false))
+                    emit(asChunk(rest))
                 }
             }
         }
@@ -243,10 +251,14 @@ abstract class AbstractLangChainAdapter(
 
             override fun onPartialThinking(thinking: PartialThinking) {
                 lastActivityAt.set(System.currentTimeMillis())
+                val text = thinking.text()
+                if (!text.isNullOrEmpty()) {
+                    chunkChannel.trySend(THINKING_MARK + text)
+                }
             }
 
             override fun onPartialThinking(thinking: PartialThinking, context: PartialThinkingContext) {
-                lastActivityAt.set(System.currentTimeMillis())
+                onPartialThinking(thinking)
             }
 
             override fun onCompleteResponse(response: ChatResponse) {
@@ -317,7 +329,7 @@ abstract class AbstractLangChainAdapter(
                     break
                 }
                 // Got a chunk — emit it as an incremental delta.
-                emit(ChatChunk(delta = chunk, isComplete = false))
+                emit(asChunk(chunk))
                 // Check if the producer signalled completion while we
                 // were emitting.  If so, drain any remaining queued
                 // chunks and exit.
@@ -358,6 +370,14 @@ abstract class AbstractLangChainAdapter(
             toolCalls = nativeToolCalls
         ))
     }
+
+    /** Splits a queued delta into answer text or reasoning. */
+    protected fun asChunk(queued: String): ChatChunk =
+        if (queued.startsWith(THINKING_MARK)) {
+            ChatChunk(delta = queued.removePrefix(THINKING_MARK), isThinking = true)
+        } else {
+            ChatChunk(delta = queued, isComplete = false)
+        }
 
     // ============================================================
     //  Common helpers
