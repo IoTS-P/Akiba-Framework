@@ -553,8 +553,10 @@ object ProjectPrograms {
     }
 
     private fun resolveFolder(root: DomainFolder, path: String): DomainFolder {
-        if (path.isBlank()) return root
-        return path.trim('/').split('/').fold(root) { acc, segment ->
+        // "/" is how a person writes the project root; the root folder has no name, so the
+        // empty path is the only spelling that reaches it. Both are accepted here.
+        val segments = path.trim('/').split('/').filter { it.isNotBlank() }
+        return segments.fold(root) { acc, segment ->
             acc.getFolder(segment) ?: throw IllegalArgumentException("Folder '$path' does not exist")
         }
     }
