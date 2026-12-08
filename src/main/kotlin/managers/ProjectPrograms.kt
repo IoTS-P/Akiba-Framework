@@ -147,6 +147,154 @@ object ProjectPrograms {
         return outcome
     }
 
+    /** What a program says about itself: its identities and the language it is in. */
+    data class ProgramDescription(
+        val path: String,
+        val programId: String?,
+        val binaryId: Long?,
+        /** Language the program is stored in, e.g. `ARM:LE:32:v8`. */
+        val languageId: String?,
+        /** Compiler spec the program is stored with, e.g. `gcc`. */
+        val compilerSpecId: String?,
+        val executableFormat: String?,
+    )
+
+    /**
+     * Read one program's identity and language without changing it.
+     *
+     * The Projects sidebar shows these so a re-import starts from what the program
+     * actually is, not from what the binary's row happens to claim.
+     */
+    fun describeProgram(projectName: String, projectDirectory: Path, path: String): ProgramDescription {
+        requireExists(projectDirectory, projectName)
+        var project: GhidraProject? = null
+        try {
+            project = open(projectName, projectDirectory)
+            val (parent, name) = resolveParent(project.projectData.rootFolder, path)
+            parent.getFile(name) ?: throw IllegalArgumentException("'$path' is not a program in '$projectName'")
+            val program = project.openProgram(parent.pathname, name, true)
+            try {
+                return ProgramDescription(
+                    path = path,
+                    programId = ProgramIdentity.read(program),
+                    binaryId = ProgramIdentity.readBinaryId(program),
+                    languageId = runCatching { program.languageID.idAsString }.getOrNull(),
+                    compilerSpecId = runCatching { program.compilerSpec.compilerSpecID.idAsString }.getOrNull(),
+                    executableFormat = runCatching { program.executableFormat }.getOrNull(),
+                )
+            } finally {
+                runCatching { project.close(program) }
+            }
+        } finally {
+            runCatching { project?.close() }
+        }
+    }
+
+    /**
+     * Rebuild a program from its stored binary under a chosen language.
+     *
+     * The language of a program is fixed when its file is created, so changing it
+     * is not an edit: the file is deleted and imported again from the bytes it came
+     * from. Two things survive on purpose — the program id, which session bindings
+     * and module results name, and the workspace, which holds the notes about it.
+     *
+     * @param source the stored binary, unchanged since the first import
+     * @param languageId language to import as, or null to let Ghidra decide again
+     * @param compilerSpecId compiler spec for that language, or null for its default
+     * @param format loader to import with, e.g. `Raw Binary`; null lets Ghidra pick,
+     *        which is right for well-formed files and wrong for damaged ones
+     */
+    fun reimportProgram(
+        projectName: String,
+        projectDirectory: Path,
+        path: String,
+        source: Path,
+        languageId: String? = null,
+        compilerSpecId: String? = null,
+        format: String? = null,
+    ): ImportOutcome {
+        require(Files.isRegularFile(source)) { "The stored binary for '$path' is missing" }
+        val loader = format?.let {
+            ProgramManager.loaderFor(it) ?: throw IllegalArgumentException("Unknown format '$it'")
+        }
+        requireExists(projectDirectory, projectName)
+
+        var project: GhidraProject? = null
+        var programId: String? = null
+        var binaryId: Long? = null
+        var folderPath = ""
+        var name = ""
+        val outcome = try {
+            project = open(projectName, projectDirectory)
+            val (parent, fileName) = resolveParent(project.projectData.rootFolder, path)
+            val file = parent.getFile(fileName)
+                ?: throw IllegalArgumentException("'$path' is not a program in '$projectName'")
+            folderPath = parent.pathname
+            name = fileName
+
+            val existing = project.openProgram(folderPath, name, true)
+            try {
+                programId = ProgramIdentity.read(existing)
+                binaryId = ProgramIdentity.readBinaryId(existing)
+            } finally {
+                runCatching { project.close(existing) }
+            }
+
+            // Ghidra will not delete a file another handle still holds, so the read
+            // above closed it before this point.
+            file.delete()
+            require(parent.getFile(fileName) == null) {
+                "Ghidra could not delete '$path' before re-importing it"
+            }
+
+            val program = ProgramManager.loadProgram(
+                source, project, languageId = languageId, compilerSpecId = compilerSpecId, loader = loader,
+            ) ?: throw IllegalArgumentException(
+                "Ghidra could not import '${source.fileName}' as ${languageId ?: "its own choice"}"
+            )
+            var arch: String? = null
+            var format: String? = null
+            var compiler: String? = null
+            try {
+                // Same treatment as an import: identity first, then what the loader chose.
+                val txId = program.startTransaction("reimport")
+                try {
+                    program.name = name
+                    programId?.let { ProgramIdentity.restore(program, it) }
+                    binaryId?.takeIf { it > 0 }?.let { ProgramIdentity.setBinaryId(program, it) }
+                    arch = runCatching { program.languageID.toString() }.getOrNull()
+                    format = runCatching { program.executableFormat }.getOrNull()
+                    compiler = runCatching { program.compiler }.getOrNull()
+                } finally {
+                    program.endTransaction(txId, true)
+                }
+                project.saveAs(program, folderPath, name, false)
+            } finally {
+                runCatching { project.close(program) }
+            }
+            logger.info(
+                "Re-imported '{}' in '{}' as {} ({})", path, projectName, arch, compiler
+            )
+            ImportOutcome(
+                program = name,
+                folder = folderPath,
+                programId = programId,
+                arch = arch,
+                executableFormat = format,
+                compilerSpec = compiler,
+            )
+        } finally {
+            runCatching { project?.close() }
+        }
+
+        ProjectIndex.refresh(projectName, projectDirectory)
+        if (binaryId != null && binaryId!! > 0) {
+            val programPath = "${outcome.folder.trim('/')}/${outcome.program}".trimStart('/')
+            ProjectIndex.setBinaryId(projectName, projectDirectory, programPath, binaryId!!)
+        }
+        return outcome
+    }
+
     /**
      * @param asName optional target name; Ghidra appends a suffix when the name is
      *        taken instead of overwriting, and the outcome reports what was written

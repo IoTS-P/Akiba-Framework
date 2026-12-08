@@ -37,6 +37,7 @@ import org.iotsplab.akiba.server.routes.fileRoutes
 import org.iotsplab.akiba.server.routes.instanceRoutes
 import org.iotsplab.akiba.server.routes.llmConfigRoutes
 import org.iotsplab.akiba.server.routes.moduleRoutes
+import org.iotsplab.akiba.server.routes.languageRoutes
 import org.iotsplab.akiba.server.routes.projectRoutes
 import org.iotsplab.akiba.server.routes.queryRoutes
 import org.iotsplab.akiba.server.routes.runtimeConfigRoutes
@@ -200,6 +201,7 @@ object AkibaServer {
                     skillRoutes()
                     moduleRoutes()
                     projectRoutes(config.daemonHost, config.daemonPort)
+                    languageRoutes()
                     llmConfigRoutes()
                     runtimeConfigRoutes()
                     updateRoutes()

@@ -64,6 +64,18 @@ object ProgramIdentity {
     }
 
     /**
+     * Write back an id this program had before it was rebuilt.
+     *
+     * A re-import replaces the program file but not the thing the rest of the
+     * system refers to it by: session bindings and module results still name the
+     * old id, so the fresh program has to inherit it.
+     */
+    fun restore(program: Program, id: String) {
+        program.getOptions(Program.PROGRAM_INFO).setString(OPTION_KEY, id)
+        logger.info("Restored program id {} on '{}'", id, program.name)
+    }
+
+    /**
      * Always issue a fresh id, for a copy.
      *
      * A copy is a separate artifact: sharing the id would make two programs

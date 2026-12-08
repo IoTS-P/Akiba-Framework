@@ -149,6 +149,13 @@ object ProgramManager {
         "Portable Executable (PE)" to PeLoader::class.java,
     )
 
+    /** Formats a re-import may name, i.e. the loaders this build knows how to run. */
+    val formats: List<String> get() = loaderMap.keys.toList()
+
+    /** The loader for a format name, or null when the name is not one of [formats]. */
+    fun loaderFor(format: String): Class<out Loader>? =
+        loaderMap.entries.firstOrNull { it.key.equals(format, ignoreCase = true) }?.value
+
     /**
      * Initialize the program manager, including:
      * 1. Initialize log directories
@@ -818,10 +825,23 @@ object ProgramManager {
      * @param path     Path to the binary file on disk.
      * @param project  The [GhidraProject] that owns the imported program.
      * @param language Optional [Language]; when null, Ghidra will auto-detect.
+     * @param languageId Optional language id such as `ARM:LE:32:v8`; overrides detection,
+     *        which is what a re-import with a user-chosen architecture needs.
+     * @param compilerSpecId Optional compiler spec id such as `gcc`; only meaningful
+     *        together with a language, since specs belong to a language.
+     * @param loader Optional loader that decides the format; when null the loader is
+     *        chosen by the file's contents, which is occasionally wrong.
      * @return The primary [Program] produced by the loader, or null if the
      *         load yielded no results.
      */
-    fun loadProgram(path: Path, project: GhidraProject, language: Language? = null): Program? {
+    fun loadProgram(
+        path: Path,
+        project: GhidraProject,
+        language: Language? = null,
+        languageId: String? = null,
+        compilerSpecId: String? = null,
+        loader: Class<out Loader>? = null,
+    ): Program? {
         val builder = ProgramLoader.builder()
             .source(path.toFile())
             .project(project.getProject())
@@ -829,6 +849,15 @@ object ProgramManager {
 
         if (language != null) {
             builder.language(language.languageID)
+        }
+        if (!languageId.isNullOrBlank()) {
+            builder.language(languageId)
+        }
+        if (!compilerSpecId.isNullOrBlank()) {
+            builder.compiler(compilerSpecId)
+        }
+        if (loader != null) {
+            builder.loaders(loader)
         }
 
         val loadResults = try {

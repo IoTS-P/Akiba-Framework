@@ -152,6 +152,17 @@ data class ImportProgramRequest(
     val asName: String? = null,
 )
 
+/** Body of `POST /projects/{name}/programs/reimport`. */
+data class ReimportProgramRequest(
+    val path: String,
+    /** Language to import as, e.g. `ARM:LE:32:v8`; null keeps what Ghidra detects. */
+    val languageId: String? = null,
+    /** Compiler spec of that language, e.g. `gcc`; null takes the language default. */
+    val compilerSpecId: String? = null,
+    /** Loader to import with, e.g. `Raw Binary`; null lets Ghidra pick the format. */
+    val format: String? = null,
+)
+
 /** Body of `POST /projects/{name}/folders` and `PATCH /projects/{name}/entries`. */
 data class FolderRequest(val path: String = "", val name: String)
 /**
@@ -1060,6 +1071,108 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
         }
     }
 
+    /**
+     * What one program is: its identities and the language it is stored in.
+     *
+     * The status bar above a program's workspace reads this, so a re-import starts
+     * from the program itself rather than from the binary's row.
+     */
+    get("/projects/{name}/program") {
+        if (!call.requireAuthenticated()) return@get
+        val projectName = call.parameters["name"]
+            ?: return@get call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing project name"))
+        if (!isValidProjectName(projectName)) {
+            return@get call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Invalid project name: $projectName"))
+        }
+        val path = call.request.queryParameters["path"]?.trim()
+        if (path.isNullOrBlank()) {
+            return@get call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing program path"))
+        }
+
+        try {
+            val description = ProjectPrograms.describeProgram(
+                projectName, call.currentUserGhidraProjectsRoot(), path,
+            )
+            call.respond(
+                mapOf(
+                    "path" to description.path,
+                    "programId" to description.programId,
+                    "binaryId" to description.binaryId,
+                    "languageId" to description.languageId,
+                    "compilerSpecId" to description.compilerSpecId,
+                    "format" to description.executableFormat,
+                )
+            )
+        } catch (e: IllegalArgumentException) {
+            call.respond(HttpStatusCode.BadRequest, mapOf("error" to (e.message ?: "Cannot read the program")))
+        } catch (e: Exception) {
+            val (status, body) = errorPayload(e)
+            call.respond(status, body)
+        }
+    }
+
+    /**
+     * Rebuild a program under a chosen language.
+     *
+     * The program file is deleted and imported again from the stored binary; its
+     * id and its workspace survive, so a session bound to it keeps working.
+     */
+    post("/projects/{name}/programs/reimport") {
+        if (!call.requireAuthenticated()) return@post
+        val projectName = call.parameters["name"]
+            ?: return@post call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing project name"))
+        if (!isValidProjectName(projectName)) {
+            return@post call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Invalid project name: $projectName"))
+        }
+        val instance = call.requireInstanceHeader() ?: return@post
+        val req = call.receive<ReimportProgramRequest>()
+        if (req.path.isBlank()) {
+            return@post call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing program path"))
+        }
+
+        try {
+            val root = call.currentUserGhidraProjectsRoot()
+            val before = ProjectPrograms.describeProgram(projectName, root, req.path)
+            val binaryId = before.binaryId
+                ?: throw IllegalArgumentException(
+                    "'${req.path}' has no binary recorded, so there is nothing to re-import from"
+                )
+            val source = Path.of(
+                System.getProperty("user.home"), ".akiba", "binaries", instance, "original", "$binaryId.bin"
+            )
+            require(Files.isRegularFile(source)) {
+                "Binary '$binaryId' has no stored file in instance '$instance'"
+            }
+
+            val outcome = ProjectPrograms.reimportProgram(
+                projectName = projectName,
+                projectDirectory = root,
+                path = req.path,
+                source = source,
+                languageId = req.languageId?.takeIf { it.isNotBlank() },
+                compilerSpecId = req.compilerSpecId?.takeIf { it.isNotBlank() },
+                format = req.format?.takeIf { it.isNotBlank() },
+            )
+            recordDetectedMetadata(instance, binaryId, outcome)
+
+            call.respond(
+                mapOf(
+                    "program" to outcome.program,
+                    "folder" to outcome.folder,
+                    "programId" to outcome.programId,
+                    "arch" to outcome.arch,
+                    "format" to outcome.executableFormat,
+                    "compilerSpec" to outcome.compilerSpec,
+                )
+            )
+        } catch (e: IllegalArgumentException) {
+            call.respond(HttpStatusCode.BadRequest, mapOf("error" to (e.message ?: "Re-import failed")))
+        } catch (e: Exception) {
+            val (status, body) = errorPayload(e)
+            call.respond(status, body)
+        }
+    }
+
     get("/projects/{name}/export") {
         if (!call.requireAuthenticated()) return@get
         val projectName = call.parameters["name"]
@@ -1817,6 +1930,11 @@ private fun recordDetectedMetadata(instance: String, binaryId: Long, outcome: Pr
     if (values.isEmpty()) return
     runCatching {
         RecordsRepository(ServerDatabase.config).writeAll(instance, "binaries", binaryId, values)
+    }.onSuccess {
+        importLog.info(
+            "[import] binary #{} recorded as {} / {} / {}",
+            binaryId, values["arch"], values["format"], values["compiler_spec"]
+        )
     }.onFailure {
         importLog.warn("[import] could not record metadata for binary #$binaryId: ${it.message}")
     }
