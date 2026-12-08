@@ -483,6 +483,37 @@ object WorkspaceManager: Closeable {
      * Safe when nothing is loaded (`false`, no-op); never throws — close errors
      * are logged at WARN and the state is still reset.
      */
+    /** Consumer that owns a program opened outside GhidraProject's batch transaction. */
+    private var directConsumer: Any? = null
+
+    /**
+     * Opens a program straight from its DomainFile, not through [GhidraProject].
+     *
+     * GhidraProject keeps one "Batch Processing" transaction open for as long as it holds
+     * the program. Everything done inside it nests, so nothing is individually undoable and
+     * the undo manager stays empty — the GUI avoids this by opening the file itself.
+     */
+    fun openProgramDirect(folderPath: String, name: String): ghidra.program.model.listing.Program? {
+        val project = proj ?: return null
+        val folder = project.getProjectData().getFolder(folderPath.ifEmpty { "/" }) ?: return null
+        val file = folder.getFile(name) ?: return null
+        val consumer = Any()
+        val program = file.getDomainObject(
+            consumer, false, false, ghidra.util.task.ConsoleTaskMonitor()
+        ) as? ghidra.program.model.listing.Program ?: return null
+        directConsumer = consumer
+        return program
+    }
+
+    /** Releases a program opened by [openProgramDirect]. */
+    fun releaseProgramDirect(program: ghidra.program.model.listing.Program?) {
+        val consumer = directConsumer ?: return
+        directConsumer = null
+        if (program == null) return
+        runCatching { program.release(consumer) }
+            .onFailure { globalLogger.warn("Could not release '{}': {}", program.name, it.message) }
+    }
+
     /**
      * Writes a changed program back to the project file.
      *
@@ -497,7 +528,13 @@ object WorkspaceManager: Closeable {
             return false
         }
         return try {
-            current.save(program)
+            // A direct-opened program is not GhidraProject's to save; its DomainFile is.
+            val file = if (directConsumer != null) program.getDomainFile() else null
+            if (file != null) {
+                file.save(ghidra.util.task.ConsoleTaskMonitor())
+            } else {
+                current.save(program)
+            }
             globalLogger.info("Saved program '{}' after changes", program.name)
             true
         } catch (e: Exception) {
