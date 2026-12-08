@@ -721,6 +721,8 @@ internal fun SessionInfo.toResponse(
     modelName = modelName,
     projectName = projectName,
     currentProgram = currentProgram,
+    currentProgramId = currentProgramId,
+    programIds = programIds,
     moduleName = moduleName,
     workflowId = workflowId,
     createdAt = createdAt,

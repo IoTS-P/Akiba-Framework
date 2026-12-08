@@ -45,6 +45,13 @@ data class AgentSessionResponse(
     val projectName: String?,
     /** Program the session is working on inside [projectName]. */
     val currentProgram: String? = null,
+    /**
+     * Identity of [currentProgram]. A name is not an identity: after a rename the name
+     * points at nothing while this still does.
+     */
+    val currentProgramId: String? = null,
+    /** Every program this conversation has worked on, oldest first. */
+    val programIds: List<String> = emptyList(),
     val moduleName: String?,
     /** Workflow run that spawned this session (null for interactive sessions). */
     val workflowId: String? = null,

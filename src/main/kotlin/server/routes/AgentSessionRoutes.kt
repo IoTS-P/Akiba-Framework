@@ -7,6 +7,8 @@ import io.ktor.server.response.*
 import io.ktor.server.routing.*
 import java.nio.file.Path
 import java.util.UUID
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.iotsplab.akiba.data.database.AgentDatabaseClient
 import org.iotsplab.akiba.data.database.DatabaseClient
 import org.iotsplab.akiba.llm.agent.context.ModelContextWindows
@@ -239,6 +241,54 @@ internal fun Route.agentSessionRoutes(daemonHost: String, daemonPort: Int) {
     }
 
     // ------ Get session messages ---------------------------------------------
+    /**
+     * Which programs this conversation has worked on, resolved to where they are now.
+     *
+     * A session stores a program id rather than a name, so a rename or a move leaves it
+     * pointing at something that still exists. What it cannot survive is deletion, and
+     * without this the reader only finds out by sending a message and waiting for the
+     * turn to come back empty.
+     */
+    get("/agent/sessions/{id}/programs") {
+        val instance = call.requireInstanceHeader() ?: return@get
+        val id = call.parameters["id"].orEmpty()
+        if (id.isBlank()) {
+            return@get call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing session id"))
+        }
+        try {
+            val info = withDaemonSession(daemonHost, daemonPort, instance) { dbClient ->
+                AgentDatabaseClient(dbClient).getSession(id)
+            }
+            val project = info.projectName
+            if (project == null) {
+                return@get call.respond(mapOf("currentProgram" to null, "bound" to null, "used" to emptyList<Any?>()))
+            }
+            val entries = withContext(Dispatchers.IO) {
+                runCatching {
+                    ProjectIndex.entries(project, call.currentUserGhidraProjectsRoot())
+                }.getOrDefault(emptyList())
+            }
+            val (bound, used) = describePrograms(
+                entries = entries,
+                programIds = info.programIds,
+                boundId = info.currentProgramId,
+                boundName = info.currentProgram,
+            )
+            call.respond(mapOf(
+                "currentProgram" to info.currentProgram,
+                "bound" to bound?.let { ref ->
+                    mapOf("id" to ref.id, "name" to ref.name, "path" to ref.path, "exists" to ref.exists)
+                },
+                "used" to used.map { ref ->
+                    mapOf("id" to ref.id, "name" to ref.name, "path" to ref.path, "exists" to ref.exists)
+                },
+            ))
+        } catch (e: Exception) {
+            val (status, body) = errorPayload(e)
+            call.respond(status, body)
+        }
+    }
+
     get("/agent/sessions/{id}/messages") {
         val instance = call.requireInstanceHeader() ?: return@get
         val id = call.parameters["id"].orEmpty()
