@@ -89,38 +89,40 @@ internal fun Route.agentChatRoutes(daemonHost: String, daemonPort: Int) {
             // open it.  FAIL FAST when the project has no program at
             // all: the worker cannot run any analysis tool without one.
             var programName: String? = null
+            // What the turn reports as its program. The session's stored id is a guess
+            // until the program has been resolved: this turn may be the one that binds it.
+            var turnProgramId: String? = sessionInfo.currentProgramId
             if (sessionInfo.binaryId == null && sessionInfo.projectName != null) {
                 val project = sessionInfo.projectName
                 val root = call.currentUserGhidraProjectsRoot()
                 val boundId = sessionInfo.currentProgramId
                 val bound = sessionInfo.currentProgram?.takeIf { it.isNotBlank() }
                 if (boundId != null) {
-                    // Identity first: the name can be stale after a rename. The index is
-                    // written whenever a project is opened — by the worker that holds it —
-                    // so a resident worker's project is covered as long as it refreshes.
-                    val resolved = ProjectIndex.pathOfProgram(project, root, boundId)
-                        ?: bound?.let { name ->
-                            ProjectIndex.entries(project, root).firstOrNull { it.name == name }?.path
+                    // The identity is the binding, and a name is not one: after a rename
+                    // the old name matches nothing, and after a move it matches the place
+                    // the program used to be. Neither is the program this conversation
+                    // agreed to work on, so neither is used as a fallback.
+                    var resolved = ProjectIndex.pathOfProgram(project, root, boundId)
+                    if (resolved == null) {
+                        // The index is written when a project is opened, so a program added
+                        // or moved while nobody held the project is not in it yet. One
+                        // rebuild is worth it before telling the user their program is gone;
+                        // a project a worker holds is skipped by the refresh itself.
+                        withContext(Dispatchers.IO) {
+                            runCatching { ProjectIndex.refreshIfStale(project, root) }
                         }
-                    programName = when {
-                        resolved != null -> resolved
-                        // No index entry: the name the session already knows is still what
-                        // the worker opens by. It reports back if the file is really gone.
-                        bound != null -> {
-                            agentRouteLogger.info(
-                                "program {} ({}) is not in the index for {}; using the name",
-                                bound, boundId, project)
-                            bound
-                        }
-                        else -> {
-                            markManualChatFailed(daemonHost, daemonPort, instance, id, "program deleted")
-                            call.respond(HttpStatusCode.Conflict, mapOf(
-                                "error" to "The program this conversation was using no longer exists. " +
-                                    "Pick another program in the header and send again."
-                            ))
-                            return@post
-                        }
+                        resolved = ProjectIndex.pathOfProgram(project, root, boundId)
                     }
+                    if (resolved == null) {
+                        markManualChatFailed(daemonHost, daemonPort, instance, id, "program deleted")
+                        call.respond(HttpStatusCode.Conflict, mapOf(
+                            "error" to "The program this conversation was using is gone. " +
+                                "Pick another program in the header and send again.",
+                            "reason" to "program_deleted",
+                        ))
+                        return@post
+                    }
+                    programName = resolved
                 } else if (bound != null) {
                     programName = bound
                 } else {
@@ -158,6 +160,7 @@ internal fun Route.agentChatRoutes(daemonHost: String, daemonPort: Int) {
                     }.getOrNull()
                 }
                 if (programId != null) {
+                    turnProgramId = programId
                     // Bind the session to what this turn actually opens; the
                     // daemon accumulates it into program_ids.
                     runCatching {
@@ -199,7 +202,7 @@ internal fun Route.agentChatRoutes(daemonHost: String, daemonPort: Int) {
                         runPooledTurn(
                             project = lockedProject,
                             sessionId = id,
-                            programId = sessionInfo.currentProgramId,
+                            programId = turnProgramId,
                             prompt = req.content,
                             systemPrompt = systemPrompt + noProgramNotice,
                             username = call.currentUsernameOrDefault(),
