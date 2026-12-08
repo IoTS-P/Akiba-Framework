@@ -338,6 +338,10 @@ fun RunScriptTool(parent: AkibaModule, agentDbClient: AgentDatabaseClient): Tool
                 // Run with timeout
                 script.startProcess(AkibaModule.DEFAULT_TIMEOUT)
 
+                // A script edits the program in memory; without this the project closes
+                // at the end of the turn and the analysis is gone with it.
+                val changed = targetProgram?.isChanged() == true
+                val saved = org.iotsplab.akiba.managers.WorkspaceManager.saveProgram(targetProgram)
                 val report = script.runtimeReportView
                 val success = script.failureSign == AkibaModule.SUCCESS
                 @Suppress("UNCHECKED_CAST")
@@ -352,6 +356,7 @@ fun RunScriptTool(parent: AkibaModule, agentDbClient: AgentDatabaseClient): Tool
                     "failureSign" to script.failureSign,
                     "output" to script.getOutput(),
                     "data" to data,
+                    "programSaved" to if (changed) saved else null,
                     "executionTimeMs" to report?.get(RuntimeReport.KEY_EXECUTION_TIME_MS),
                     "totalTimeMs" to 0L  // placeholder, overwritten below
                 ))

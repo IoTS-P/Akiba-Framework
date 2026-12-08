@@ -483,6 +483,29 @@ object WorkspaceManager: Closeable {
      * Safe when nothing is loaded (`false`, no-op); never throws — close errors
      * are logged at WARN and the state is still reset.
      */
+    /**
+     * Writes a changed program back to the project file.
+     *
+     * Ghidra keeps edits in memory and drops them when the project closes unsaved, so a
+     * turn that analysed a program would hand the next turn the original bytes. Returns
+     * true when there was nothing to write or the write succeeded.
+     */
+    fun saveProgram(program: ghidra.program.model.listing.Program?): Boolean {
+        if (program == null || !program.isChanged()) return true
+        val current = proj ?: run {
+            globalLogger.warn("Could not save '{}': no project is open", program.name)
+            return false
+        }
+        return try {
+            current.save(program)
+            globalLogger.info("Saved program '{}' after changes", program.name)
+            true
+        } catch (e: Exception) {
+            globalLogger.warn("Could not save program '{}': {}", program.name, e.message)
+            false
+        }
+    }
+
     fun releaseActiveProject(): Boolean {
         val current = proj ?: run {
             projectLoaded = false
