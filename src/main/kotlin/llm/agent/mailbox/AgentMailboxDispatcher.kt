@@ -151,7 +151,10 @@ class AgentMailboxDispatcher(
             try {
                 val st = agentDbClient.getRuntimeState(s.sessionId)
                 if (st != null) sessionStates[s.sessionId] = st.runtimeState
-            } catch (_: Exception) {}
+            } catch (e: Exception) {
+                // A session whose state is unknown is treated as idle below; say so.
+                logger.warn("could not read runtime state of session {}: {}", s.sessionId, e.message)
+            }
         }
 
         val now = System.currentTimeMillis()

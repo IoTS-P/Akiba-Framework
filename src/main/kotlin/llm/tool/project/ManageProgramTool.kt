@@ -20,6 +20,9 @@ import org.iotsplab.akiba.managers.WorkspaceManager
 import org.iotsplab.akiba.llm.agent.module.AgentModule
 import org.iotsplab.akiba.utils.AkibaJson
 
+private val toolLog: org.apache.logging.log4j.Logger =
+    org.apache.logging.log4j.LogManager.getLogger("ManageProgramTool")
+
 /**
  * Projects and the programs inside them: list, inspect, copy, move, rename, delete,
  * re-import, and pick the one the conversation is using.
@@ -393,6 +396,10 @@ private suspend fun recordMetadata(parent: AgentModule, binaryId: Long, outcome:
                 parent.dbClient.tableUnlock("binaries")
             }
         }
+    }.onFailure {
+        // The rebuild succeeded but the row still says what it said before, which the
+        // next import would then follow; silently dropping this would be a trap.
+        toolLog.warn("could not record {} on binary #{}: {}", values, binaryId, it.message)
     }
 }
 

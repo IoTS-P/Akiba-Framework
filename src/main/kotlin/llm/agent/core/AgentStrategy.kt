@@ -19,6 +19,8 @@ import org.iotsplab.akiba.llm.memory.MemoryType
 import org.iotsplab.akiba.llm.tool.core.ToolRegistry
 import org.iotsplab.akiba.llm.tool.core.ToolRunner
 
+private val strategyLog: org.apache.logging.log4j.Logger = LogManager.getLogger(AgentStrategy::class.java)
+
 // ============================================================
 //  Agent Strategy — interface
 // ============================================================
@@ -331,7 +333,11 @@ class StrategyContext(
                     durationMs = durationMs
                 )
                 resultStored = true
-            } catch (_: Exception) {}
+            } catch (e: Exception) {
+                // Without a stored result the observation loses its uuid, so the agent can
+                // no longer fetch it back; worth a line in the log.
+                strategyLog.warn("could not store the result of '{}': {}", toolCall.name, e.message)
+            }
         }
 
         // Format the observation — only include result_uuid if the
@@ -402,7 +408,9 @@ class StrategyContext(
         if (sessionId != null && agentDbClient != null) {
             try {
                 agentDbClient.updateSession(sessionId, status = status)
-            } catch (_: Exception) {}
+            } catch (e: Exception) {
+                strategyLog.warn("could not set status '{}' on session {}: {}", status, sessionId, e.message)
+            }
             // Mirror onto runtime_state.  Map the strategy's
             // status vocabulary onto the runtime_state enum
             // (closed vs cancelled, error vs failed) so the
@@ -417,7 +425,11 @@ class StrategyContext(
                         runtimeState = rs,
                         closingReason = closingReason,
                     )
-                } catch (_: Exception) {}
+                } catch (e: Exception) {
+                    strategyLog.warn(
+                        "could not set runtime state '{}' on session {}: {}", rs, sessionId, e.message
+                    )
+                }
             }
         }
     }

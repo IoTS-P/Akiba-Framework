@@ -1,5 +1,6 @@
 package org.iotsplab.akiba.server.routes
 
+import org.apache.logging.log4j.LogManager
 import io.ktor.server.application.*
 import io.ktor.server.request.*
 import io.ktor.server.response.*
@@ -9,6 +10,8 @@ import org.iotsplab.akiba.data.database.AgentDatabaseClient
 import org.iotsplab.akiba.data.database.AgentDatabaseClient.ScriptExecutionInfo
 import org.iotsplab.akiba.data.database.AgentDatabaseClient.ScriptInfo
 import org.iotsplab.akiba.data.database.DatabaseClient
+
+private val scriptRouteLog: org.apache.logging.log4j.Logger = LogManager.getLogger("ScriptRoutes")
 
 data class CreateScriptRequest(
     val name: String,
@@ -406,7 +409,13 @@ private fun executeScript(agentDbClient: AgentDatabaseClient, executionId: Int, 
         try {
             agentDbClient.updateScriptOutput(script.id, "Error: $errorMsg", "failed", script.maxOutputSize)
             agentDbClient.updateScriptExecution(executionId, null, "failed", errorMsg)
-        } catch (_: Exception) { }
+        } catch (e: Exception) {
+            // The run failed and the record of it failed too: the execution row would stay
+            // "running" forever, which is exactly what the user would then report.
+            scriptRouteLog.warn(
+                "could not record the failure of execution {}: {}", executionId, e.message
+            )
+        }
     }
 }
 

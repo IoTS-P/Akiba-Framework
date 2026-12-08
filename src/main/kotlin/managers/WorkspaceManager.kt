@@ -536,10 +536,17 @@ object WorkspaceManager: Closeable {
         }
         try {
             ProgramManager.autoAnalyzeInTimeout(program, mainConf.autoAnalysisTimeout)
-        } catch (_: Exception) { }
+        } catch (e: Exception) {
+            // Analysis is best-effort here; the import itself is not.
+            globalLogger.warn("auto analysis of '{}' did not finish: {}", program.name, e.message)
+        }
         try {
             project.saveAs(program, "/", program.name, true)
-        } catch (_: Exception) { }
+        } catch (e: Exception) {
+            globalLogger.error("could not save imported program '{}': {}", program.name, e.message, e)
+            runCatching { project.close(program) }
+            return null
+        }
         return program
     }
 

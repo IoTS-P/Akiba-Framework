@@ -233,7 +233,10 @@ class AgentWatchdog(
                 if (st != null && st.runtimeState != RuntimeState.STANDBY.wire()) {
                     wakeupCount.remove(s.sessionId)
                 }
-            } catch (_: Exception) {}
+            } catch (e: Exception) {
+                // Counters stay as they are, which can delay a wakeup; worth knowing.
+                logger.warn("could not read runtime state of session {}: {}", s.sessionId, e.message)
+            }
         }
     }
 

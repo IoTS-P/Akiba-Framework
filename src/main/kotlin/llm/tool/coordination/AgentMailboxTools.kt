@@ -1,5 +1,6 @@
 package org.iotsplab.akiba.llm.tool.coordination
 
+import org.apache.logging.log4j.LogManager
 import org.iotsplab.akiba.data.database.AgentDatabaseClient
 import org.iotsplab.akiba.llm.agent.core.SYSTEM_SESSION_UUID
 import org.iotsplab.akiba.llm.agent.mailbox.AgentMailboxService
@@ -16,6 +17,8 @@ import org.iotsplab.akiba.llm.tool.core.Tool
 import org.iotsplab.akiba.llm.tool.core.ToolDedupStrategy
 import org.iotsplab.akiba.llm.tool.core.ToolParameter
 import org.iotsplab.akiba.utils.AkibaJson
+
+private val mailboxLog: org.apache.logging.log4j.Logger = LogManager.getLogger("AgentMailboxTools")
 
 // ============================================================
 //  AgentMailboxTools — inter-agent mailbox / artifact tools
@@ -768,7 +771,9 @@ private fun closeSingleConversation(
                 inReplyToMessageId = convId,
             )
             notified++
-        } catch (_: Exception) { }
+        } catch (e: Exception) {
+            mailboxLog.warn("could not tell session {} that conversation #{} closed: {}", recipient, convId, e.message)
+        }
     }
 
     return mapOf(

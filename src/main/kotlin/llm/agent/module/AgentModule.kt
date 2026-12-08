@@ -1,5 +1,6 @@
 package org.iotsplab.akiba.llm.agent.module
 
+import org.apache.logging.log4j.LogManager
 import ghidra.program.model.listing.Program
 import java.nio.file.Files
 import java.nio.file.Path
@@ -51,6 +52,8 @@ import org.iotsplab.akiba.utils.WithAgentMaxIterations
 import org.iotsplab.akiba.utils.WithBundledSkills
 import org.iotsplab.akiba.utils.WithScriptFile
 import org.iotsplab.akiba.llm.agent.strategy.ReActStrategy
+
+private val moduleLog: org.apache.logging.log4j.Logger = LogManager.getLogger(AgentModule::class.java)
 
 // ============================================================
 //  AgentModule — one-click deployable agent module
@@ -1220,14 +1223,18 @@ abstract class AgentModule(
                 val errorReason = "uncaught_exception: ${e.javaClass.simpleName}: ${e.message?.take(400)}"
                 try {
                     agentDbClient.updateSession(sessionId, status = "error")
-                } catch (_: Exception) {}
+                } catch (e2: Exception) {
+                    moduleLog.warn("could not mark session {} as failed: {}", sessionId, e2.message)
+                }
                 try {
                     agentDbClient.setRuntimeState(
                         sessionId,
                         RuntimeState.ERROR.wire(),
                         closingReason = errorReason,
                     )
-                } catch (_: Exception) {}
+                } catch (e2: Exception) {
+                    moduleLog.warn("could not set runtime state on session {}: {}", sessionId, e2.message)
+                }
             }
             withContext(NonCancellable) {
                 agent.processCompletionLatch.complete(ProcessExitReason.ERROR)

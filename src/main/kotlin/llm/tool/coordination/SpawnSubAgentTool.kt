@@ -1,5 +1,6 @@
 package org.iotsplab.akiba.llm.tool.coordination
 
+import org.apache.logging.log4j.LogManager
 import com.fasterxml.jackson.databind.JsonNode
 import org.iotsplab.akiba.data.database.AgentDatabaseClient
 import org.iotsplab.akiba.llm.agent.context.ModelContextWindows
@@ -30,6 +31,8 @@ import org.iotsplab.akiba.llm.tool.core.ToolParameter
 import org.iotsplab.akiba.llm.tool.core.ToolRegistry
 import org.iotsplab.akiba.utils.AkibaJson
 import org.iotsplab.akiba.llm.agent.strategy.ReActStrategy
+
+private val subAgentLog: org.apache.logging.log4j.Logger = LogManager.getLogger("SpawnSubAgentTool")
 
 /**
  * Build the async `spawn_sub_agent` tool.
@@ -249,8 +252,17 @@ private fun markChildSessionError(
     childSessionId: String,
     reason: String,
 ) {
-    try { agentDbClient.setRuntimeState(childSessionId, RuntimeState.ERROR.wire(), reason) } catch (_: Exception) {}
-    try { agentDbClient.updateSession(childSessionId, status = "error") } catch (_: Exception) {}
+    // A child left marked as running never finishes as far as its parent is concerned.
+    try {
+        agentDbClient.setRuntimeState(childSessionId, RuntimeState.ERROR.wire(), reason)
+    } catch (e: Exception) {
+        subAgentLog.warn("could not mark child session {} as failed: {}", childSessionId, e.message)
+    }
+    try {
+        agentDbClient.updateSession(childSessionId, status = "error")
+    } catch (e: Exception) {
+        subAgentLog.warn("could not set status 'error' on child session {}: {}", childSessionId, e.message)
+    }
 }
 
 private fun spawnFromTemplate(
