@@ -78,6 +78,15 @@ class RecordsRepository(private val config: ServerDbConfig) {
         mapOf("id" to id, "tables" to tables)
     }
 
+    /** Whether `binaries` still holds [id] — a program can outlive the row it came from. */
+    fun binaryExists(instance: String, id: Long): Boolean =
+        connect(instance).use { conn ->
+            conn.prepareStatement("SELECT 1 FROM binaries WHERE id = ?").use { stmt ->
+                stmt.setLong(1, id)
+                stmt.executeQuery().use { it.next() }
+            }
+        }
+
     /**
      * The id of the binary whose checksum is [checksum], or null.
      *

@@ -1141,10 +1141,14 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
         try {
             val root = call.currentUserGhidraProjectsRoot()
             val before = ProjectPrograms.describeProgram(projectName, root, req.path)
-            val binaryId = before.binaryId
+            val recordedId = before.binaryId
                 ?: throw IllegalArgumentException(
                     "'${req.path}' has no binary recorded, so there is nothing to re-import from"
                 )
+            // The row this program was imported from may be gone (deleted in the Files
+            // page and imported again since). Settle that before rebuilding, so the file
+            // that is re-imported and the row that is written are the same one.
+            val binaryId = resolveBinaryRow(instance, recordedId, projectName, root, req.path) ?: recordedId
             val source = Path.of(
                 System.getProperty("user.home"), ".akiba", "binaries", instance, "original", "$binaryId.bin"
             )
@@ -1161,16 +1165,7 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
                 compilerSpecId = req.compilerSpecId?.takeIf { it.isNotBlank() },
                 format = req.format?.takeIf { it.isNotBlank() },
             )
-            // A row that disappeared leaves the program pointing at nothing; the file's
-            // checksum can find the row that replaced it.
-            var recorded = recordDetectedMetadata(instance, binaryId, outcome)
-            var effectiveBinaryId = binaryId
-            if (!recorded) {
-                relinkByChecksum(instance, binaryId, outcome, projectName, root, req.path)?.let {
-                    recorded = true
-                    effectiveBinaryId = it
-                }
-            }
+            val recorded = recordDetectedMetadata(instance, binaryId, outcome)
 
             call.respond(
                 mapOf(
@@ -1178,7 +1173,7 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
                     "folder" to outcome.folder,
                     "programId" to outcome.programId,
                     "metadataRecorded" to recorded,
-                    "binaryId" to effectiveBinaryId,
+                    "binaryId" to binaryId,
                     "arch" to outcome.arch,
                     "format" to outcome.executableFormat,
                     "compilerSpec" to outcome.compilerSpec,
@@ -1963,36 +1958,36 @@ private fun recordDetectedMetadata(instance: String, binaryId: Long, outcome: Pr
 }
 
 /**
- * Find the row this program should really point at.
+ * The `binaries` row this program should be bound to.
  *
- * A program outlives the row it was imported from whenever that row is deleted, and
- * the checksum of the stored file is what still ties them together. When exactly one
- * row carries it, the program is repointed and its new metadata recorded there.
+ * A program keeps a copy of its file, so deleting the row it came from breaks nothing
+ * until the link is needed: a re-import, a metadata update, a relink. The stored file's
+ * checksum is what still ties the two together, so when the recorded id has no row and
+ * exactly one row carries the same checksum, the program is repointed to it.
  *
- * @return the id it was repointed to, or null when nothing could be found
+ * @return a row id that exists, or null when the row cannot be replaced
  */
-private fun relinkByChecksum(
+private fun resolveBinaryRow(
     instance: String,
-    missingId: Long,
-    outcome: ProjectPrograms.ImportOutcome,
+    recordedId: Long,
     projectName: String,
     projectDirectory: java.nio.file.Path,
     path: String,
 ): Long? {
+    val repository = RecordsRepository(ServerDatabase.config)
+    if (runCatching { repository.binaryExists(instance, recordedId) }.getOrDefault(false)) return recordedId
+
     val stored = java.nio.file.Path.of(
-        System.getProperty("user.home"), ".akiba", "binaries", instance, "original", "$missingId.bin"
+        System.getProperty("user.home"), ".akiba", "binaries", instance, "original", "$recordedId.bin"
     )
     if (!Files.isRegularFile(stored)) return null
 
     val checksum = runCatching { ProgramManager.getFileMD5Checksum(stored) }.getOrNull() ?: return null
-    val repository = RecordsRepository(ServerDatabase.config)
     val found = runCatching { repository.findBinaryByChecksum(instance, checksum) }.getOrNull() ?: return null
-    if (found == missingId) return null
+    if (found == recordedId) return null
 
-    runCatching { repository.writeAll(instance, "binaries", found, metadataValues(outcome)) }
-        .onFailure { importLog.warn("[import] relink wrote no metadata for binary #$found: ${it.message}") }
     runCatching { ProjectPrograms.reassignBinary(projectName, projectDirectory, path, found) }
-        .onFailure { importLog.warn("[import] relink could not repoint '$path': ${it.message}") }
-    importLog.info("[import] '$path' relinked from binary #{} to #{} by checksum", missingId, found)
+        .onFailure { importLog.warn("[import] could not repoint '$path' at binary #$found: ${it.message}") }
+    importLog.info("[import] '$path' was bound to binary #{} instead of missing #{}", found, recordedId)
     return found
 }
