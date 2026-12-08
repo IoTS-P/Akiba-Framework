@@ -868,7 +868,9 @@ object ProgramManager {
         if (loader != null) {
             builder.loaders(loader)
         }
-        if (!baseAddress.isNullOrBlank()) {
+        // Only the raw loader takes a base address; handing it to a format loader makes
+        // Ghidra warn about an argument it skips.
+        if (!baseAddress.isNullOrBlank() && (loader == null || loader == BinaryLoader::class.java)) {
             builder.addLoaderArg("baseAddr", baseAddress)
         }
 

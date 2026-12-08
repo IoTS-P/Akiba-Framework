@@ -209,6 +209,12 @@ object ProjectIndex {
 
     /** Record the binary a program was imported from; import, copy and move only. */
     internal fun setBinaryId(projectName: String, projectDirectory: Path, path: String, binaryId: Long): Boolean {
+        if (!ServerDatabase.isInitialized) {
+            // A worker JVM imports too, and it has no server database to write to. The
+            // server rebuilds the index after the turn, so nothing is lost here.
+            logger.debug("Skipping binary id for '{}': this process has no server database", path)
+            return false
+        }
         val dir = projectKey(projectName, projectDirectory)
         return runCatching {
             ServerDatabase.newConnection().use { conn ->
