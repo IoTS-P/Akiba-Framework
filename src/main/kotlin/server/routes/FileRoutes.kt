@@ -12,6 +12,7 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import org.iotsplab.akiba.managers.ProjectIndex
 import org.iotsplab.akiba.server.db.RecordsRepository
 import org.iotsplab.akiba.server.db.ServerDatabase
 import org.iotsplab.akiba.utils.GlobalConfig
@@ -511,6 +512,21 @@ fun Route.fileRoutes(daemonHost: String, daemonPort: Int) {
             return@delete
         }
         logger.info("File delete requested for instance '{}': {} id(s)", instance, ids.size)
+        // A program imported from a binary keeps working on its own copy, but its
+        // akiba.binary.id would then point at nothing: no re-import, no metadata, no
+        // relink. Refusing here keeps the two in step; the program can be deleted first.
+        val inUse = runCatching {
+            ids.mapNotNull { id -> ProjectIndex.programsUsing(id).takeIf { it.isNotEmpty() }?.let { id to it } }
+        }.getOrDefault(emptyList())
+        if (inUse.isNotEmpty()) {
+            val names = ids.joinToString(", ") { "#$it" }
+            val detail = inUse.joinToString("; ") { (id, programs) -> "#$id is used by ${programs.joinToString(", ")}" }
+            return@delete call.respond(HttpStatusCode.Conflict, mapOf(
+                "error" to "Cannot delete $names: $detail. Delete those programs first, " +
+                    "or import the file again; a program whose binary row is gone can never be re-imported.",
+                "usedBy" to inUse.associate { (id, programs) -> id.toString() to programs },
+            ))
+        }
         try {
             // 1. Delete the DB rows.  The daemon's DELETE cascades to
             //    results via ON DELETE CASCADE.

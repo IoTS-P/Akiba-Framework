@@ -160,6 +160,33 @@ object ProjectIndex {
         }
     }
 
+    /**
+     * Programs that were imported from [binaryId], named `project:path`.
+     *
+     * A program keeps its own copy of the file, so deleting the binary's row does not
+     * break it — it only leaves the program pointing at an id nothing answers to. The
+     * index is the only place that link is written down outside the projects.
+     */
+    fun programsUsing(binaryId: Long): List<String> {
+        check(ServerDatabase.isInitialized) { "Server database is not initialized" }
+        return ServerDatabase.newConnection().use { conn ->
+            conn.prepareStatement(
+                "SELECT project_dir, path FROM project_entries " +
+                    "WHERE binary_id = ? AND folder = false ORDER BY project_dir, path"
+            ).use { stmt ->
+                stmt.setLong(1, binaryId)
+                stmt.executeQuery().use { rs ->
+                    buildList {
+                        while (rs.next()) {
+                            val project = Path.of(rs.getString("project_dir")).fileName.toString()
+                            add("$project:${rs.getString("path")}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /** Drop every row of [projectName]; called when the project is deleted. */
     /** Record a program's identity after it was opened and stamped. */
     fun setProgramId(projectName: String, projectDirectory: Path, path: String, programId: String): Boolean {
