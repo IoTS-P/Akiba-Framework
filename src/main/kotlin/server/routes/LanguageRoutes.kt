@@ -57,6 +57,17 @@ fun Route.languageRoutes() {
                     .sorted()
             }.getOrDefault(emptyList())
             languageLog.info("[languages] processors: {}", processors.joinToString(", "))
+            // Two samples, so a compiler list that looks wrong can be checked against Ghidra
+            // instead of against the UI.
+            listOf("x86:LE:32:default", "ARM:LE:32:v8").forEach { id ->
+                val specs = runCatching {
+                    DefaultLanguageService.getLanguageService()
+                        .getLanguageDescription(ghidra.program.model.lang.LanguageID(id))
+                        ?.compatibleCompilerSpecDescriptions
+                        ?.map { it.compilerSpecID.idAsString }
+                }.getOrNull()
+                languageLog.info("[languages] {} offers specs {}", id, specs)
+            }
         } else {
             languageLog.warn("[languages] Ghidra did not initialize, so the catalogue is empty")
         }
