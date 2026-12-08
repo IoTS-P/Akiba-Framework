@@ -221,6 +221,21 @@ object ProjectPrograms {
     }
 
     /**
+     * Whether this process currently holds [path] open.
+     *
+     * A program that is open cannot be deleted or rebuilt: Ghidra refuses to touch a
+     * domain file another handle is using. The agent's worker holds the program it is
+     * analysing, which is exactly the one a caller usually wants to rebuild.
+     */
+    fun isProgramOpen(projectName: String, projectDirectory: Path, path: String): Boolean {
+        val handle = WorkspaceManager.attachedProject(projectName, projectDirectory) ?: return false
+        return runCatching {
+            val (parent, name) = resolveParent(handle.projectData.rootFolder, path)
+            parent.getFile(name)?.isBusy == true
+        }.getOrDefault(false)
+    }
+
+    /**
      * Read one program's identity and language without changing it.
      *
      * The Projects sidebar shows these so a re-import starts from what the program

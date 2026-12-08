@@ -41,7 +41,8 @@ fun ManageProgramTool(parent: AgentModule): Tool = Tool(
         appendLine("  status   — one program's identity, language, compiler spec and format")
         appendLine("  languages — the language and compiler combinations this build can import as")
         appendLine("  open     — make a program the one this conversation is using (asks the user)")
-        appendLine("  copy     — duplicate a program inside the same project")
+        appendLine("  copy     — duplicate a program inside the same project; newName names the copy")
+        appendLine("             (a copy is a separate program, not a way to change the original)")
         appendLine("  move     — move a program to another folder of the same project")
         appendLine("  rename   — rename a program in place")
         appendLine("  delete   — delete a program and its workspace (asks the user)")
@@ -49,6 +50,8 @@ fun ManageProgramTool(parent: AgentModule): Tool = Tool(
         appendLine("             compiler; the program id and workspace are kept, annotations are not")
         appendLine("  import   — add a binary from the file library to the project")
         appendLine("Cross-project moves are not offered: the user does those in the Projects sidebar.")
+        appendLine("reimport and delete refuse the program this conversation currently has open;")
+        appendLine("switch program first, or use the Projects sidebar.")
     },
     parameters = listOf(
         ToolParameter(
@@ -72,8 +75,37 @@ fun ManageProgramTool(parent: AgentModule): Tool = Tool(
 
 private const val TOOL_NAME = "manage_program"
 
+/**
+ * What each action reads, so a parameter it does not use is reported instead of ignored.
+ *
+ * Silently dropping `newName` once produced a copy named `…_1` that the agent then
+ * analysed as if it were the original.
+ */
+private val allowedArgs: Map<String, Set<String>> = mapOf(
+    "list" to setOf("project"),
+    "status" to setOf("project", "path"),
+    "languages" to emptySet(),
+    "open" to setOf("project", "path"),
+    "copy" to setOf("project", "path", "targetFolder", "newName"),
+    "move" to setOf("project", "path", "targetFolder", "newName"),
+    "rename" to setOf("project", "path", "newName"),
+    "delete" to setOf("project", "path"),
+    "reimport" to setOf("project", "path", "languageId", "compilerSpecId", "format"),
+    "import" to setOf("project", "binaryId", "targetFolder", "languageId", "compilerSpecId", "format"),
+)
+
 private suspend fun runManageProgram(parent: AgentModule, args: Map<String, Any?>): String {
     val action = (args["action"] as? String)?.lowercase()?.trim().orEmpty()
+    val accepted = allowedArgs[action]
+    if (accepted != null) {
+        val extra = args.keys.filter { it != "action" && it !in accepted }
+        if (extra.isNotEmpty()) {
+            return failure(
+                "'$action' does not take ${extra.joinToString(", ") { "'$it'" }}; " +
+                    "it reads ${accepted.joinToString(", ").ifEmpty { "no arguments" }}."
+            )
+        }
+    }
     return try {
         when (action) {
             "list" -> listPrograms(parent, args)
@@ -118,7 +150,8 @@ private fun listPrograms(parent: AgentModule, args: Map<String, Any?>): String =
 
 private suspend fun statusOf(parent: AgentModule, args: Map<String, Any?>): String {
     val project = projectOf(parent, args) ?: return failure("No project given and this conversation has none")
-    val path = programPath(args) ?: return failure("'path' is required")
+    val path = programPath(args) ?: currentProgram(parent)
+    ?: return failure("'path' is required: this conversation is not bound to a program")
     val description = withContext(Dispatchers.IO) {
         ProjectPrograms.describeProgram(project, projectsRoot(), path)
     }
@@ -172,11 +205,17 @@ private suspend fun copyProgram(parent: AgentModule, args: Map<String, Any?>): S
     val project = projectOf(parent, args) ?: return failure("No project given and this conversation has none")
     val path = programPath(args) ?: return failure("'path' is required")
     val target = (args["targetFolder"] as? String)?.trim().orEmpty()
-    val moved = withContext(Dispatchers.IO) {
-        ProjectPrograms.copyEntry(project, projectsRoot(), path, target)
+    val requested = (args["newName"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+    val copied = withContext(Dispatchers.IO) {
+        val result = ProjectPrograms.copyEntry(project, projectsRoot(), path, target)
+        // Ghidra answers a taken name with a suffix of its own (`…_1`); the caller asked
+        // for a specific name, so the copy is renamed rather than left under a made-up one.
+        if (requested == null) return@withContext result
+        ProjectPrograms.renameEntry(project, projectsRoot(), result, requested)
+        "${target.trim('/')}/$requested".trimStart('/')
     }
     return AkibaJson.mapper.writeValueAsString(
-        mapOf("success" to true, "project" to project, "from" to path, "to" to moved)
+        mapOf("success" to true, "project" to project, "from" to path, "to" to copied)
     )
 }
 
@@ -207,6 +246,7 @@ private suspend fun renameProgram(parent: AgentModule, args: Map<String, Any?>):
 private suspend fun deleteProgram(parent: AgentModule, args: Map<String, Any?>): String {
     val project = projectOf(parent, args) ?: return failure("No project given and this conversation has none")
     val path = programPath(args) ?: return failure("'path' is required")
+    if (inUse(project, path)) return inUseMessage(path)
 
     if (!confirm(parent, "program_delete", "delete $project:$path", "Its workspace and analysis go with it.", path)) {
         return failure("The user declined the deletion.")
@@ -223,6 +263,7 @@ private suspend fun deleteProgram(parent: AgentModule, args: Map<String, Any?>):
 private suspend fun reimportProgram(parent: AgentModule, args: Map<String, Any?>): String {
     val project = projectOf(parent, args) ?: return failure("No project given and this conversation has none")
     val path = programPath(args) ?: return failure("'path' is required")
+    if (inUse(project, path)) return inUseMessage(path)
     val languageId = (args["languageId"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
     val compilerSpecId = (args["compilerSpecId"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
     val format = (args["format"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
@@ -377,6 +418,25 @@ private suspend fun confirm(
         )
     }
 }
+
+/** The program this conversation is bound to, if any. */
+private suspend fun currentProgram(parent: AgentModule): String? {
+    val sessionId = parent.agentSessionId ?: return null
+    return runCatching { parent.agentDbClient.getSession(sessionId).currentProgram }
+        .getOrNull()
+        ?.takeIf { it.isNotBlank() }
+}
+
+/** Whether this process holds [path] open, which makes it untouchable. */
+private suspend fun inUse(project: String, path: String): Boolean =
+    withContext(Dispatchers.IO) { ProjectPrograms.isProgramOpen(project, projectsRoot(), path) }
+
+private fun inUseMessage(path: String): String = failure(
+    "'$path' is open in this conversation, and a program cannot be rebuilt or deleted while " +
+        "it is in use. Switch to another program first (manage_program open), or do it from " +
+        "the Projects sidebar. Do not copy the program and work on the copy instead: a copy " +
+        "is a different program, and its analysis does not belong to the original."
+)
 
 private fun programPath(args: Map<String, Any?>): String? =
     (args["path"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
