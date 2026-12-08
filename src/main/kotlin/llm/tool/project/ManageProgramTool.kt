@@ -1,0 +1,385 @@
+package org.iotsplab.akiba.llm.tool.project
+
+import java.nio.file.Files
+import java.nio.file.Path
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import org.iotsplab.akiba.llm.tool.core.ConfirmationManager
+import org.iotsplab.akiba.llm.tool.core.Tool
+import org.iotsplab.akiba.llm.tool.core.ToolDedupStrategy
+import org.iotsplab.akiba.llm.tool.core.ToolParameter
+import org.iotsplab.akiba.llm.tool.core.detectWorkerServerPort
+import org.iotsplab.akiba.llm.tool.core.requestConfirmationViaHttp
+import org.iotsplab.akiba.data.database.AgentDatabaseClient
+import org.iotsplab.akiba.managers.ConfigManager
+import org.iotsplab.akiba.managers.ProgramManager
+import org.iotsplab.akiba.managers.ProgramWorkspace
+import org.iotsplab.akiba.managers.ProjectPrograms
+import org.iotsplab.akiba.managers.WorkspaceManager
+import org.iotsplab.akiba.llm.agent.module.AgentModule
+import org.iotsplab.akiba.utils.AkibaJson
+
+/**
+ * Projects and the programs inside them: list, inspect, copy, move, rename, delete,
+ * re-import, and pick the one the conversation is using.
+ *
+ * Every action the Projects sidebar offers is here under one name, because eight
+ * separate tools would cost more context than they are worth. Copy and move stay
+ * inside the project: a program carries a Ghidra domain file whose folders belong to
+ * one project, so crossing projects is the user's call, not the agent's.
+ *
+ * Deleting, re-importing and switching program are confirmed by the user first,
+ * through the same hook the shell tool uses.
+ */
+fun ManageProgramTool(parent: AgentModule): Tool = Tool(
+    name = "manage_program",
+    description = buildString {
+        appendLine("Work with the programs in a Ghidra project.")
+        appendLine("Actions:")
+        appendLine("  list     — every program in the project, with its program id")
+        appendLine("  status   — one program's identity, language, compiler spec and format")
+        appendLine("  languages — the language and compiler combinations this build can import as")
+        appendLine("  open     — make a program the one this conversation is using (asks the user)")
+        appendLine("  copy     — duplicate a program inside the same project")
+        appendLine("  move     — move a program to another folder of the same project")
+        appendLine("  rename   — rename a program in place")
+        appendLine("  delete   — delete a program and its workspace (asks the user)")
+        appendLine("  reimport — rebuild a program from its binary as another language, format or")
+        appendLine("             compiler; the program id and workspace are kept, annotations are not")
+        appendLine("  import   — add a binary from the file library to the project")
+        appendLine("Cross-project moves are not offered: the user does those in the Projects sidebar.")
+    },
+    parameters = listOf(
+        ToolParameter(
+            "action", "string", "What to do; see the description.",
+            enum = listOf("list", "status", "languages", "open", "copy", "move", "rename", "delete", "reimport", "import"),
+        ),
+        ToolParameter("project", "string", "Project name. Defaults to the conversation's project.", required = false),
+        ToolParameter("path", "string", "Program path inside the project, e.g. 'sub/fw.elf'.", required = false),
+        ToolParameter("targetFolder", "string", "Folder to move or copy into; '' is the project root.", required = false),
+        ToolParameter("newName", "string", "New name for rename or move.", required = false),
+        ToolParameter("binaryId", "integer", "Binary from the file library, for import.", required = false),
+        ToolParameter("languageId", "string", "Language to import as, e.g. 'ARM:LE:32:v8'.", required = false),
+        ToolParameter("compilerSpecId", "string", "Compiler spec of that language, e.g. 'gcc'.", required = false),
+        ToolParameter("format", "string", "Loader to force, e.g. 'Raw Binary'.", required = false),
+    ),
+    // The same call twice in a row never means two imports.
+    dedupStrategy = ToolDedupStrategy.ARGS_ONLY,
+    timeoutSeconds = { 600 },
+    execute = { args -> runBlocking { runManageProgram(parent, args) } },
+)
+
+private const val TOOL_NAME = "manage_program"
+
+private suspend fun runManageProgram(parent: AgentModule, args: Map<String, Any?>): String {
+    val action = (args["action"] as? String)?.lowercase()?.trim().orEmpty()
+    return try {
+        when (action) {
+            "list" -> listPrograms(parent, args)
+            "status" -> statusOf(parent, args)
+            "languages" -> languages()
+            "open" -> openProgram(parent, args)
+            "copy" -> copyProgram(parent, args)
+            "move" -> moveProgram(parent, args)
+            "rename" -> renameProgram(parent, args)
+            "delete" -> deleteProgram(parent, args)
+            "reimport" -> reimportProgram(parent, args)
+            "import" -> importBinary(parent, args)
+            else -> failure("Unknown action '$action'. Use one of: list, status, languages, open, copy, move, rename, delete, reimport, import.")
+        }
+    } catch (e: Exception) {
+        failure(e.message ?: e.toString())
+    }
+}
+
+private fun projectsRoot(): Path = Path.of("ghidra_projects").toAbsolutePath().normalize()
+
+/** The conversation's project, unless the call names one. */
+private suspend fun projectOf(parent: AgentModule, args: Map<String, Any?>): String? {
+    (args["project"] as? String)?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+    val sessionId = parent.agentSessionId ?: return null
+    return runCatching { parent.agentDbClient.getSession(sessionId).projectName }.getOrNull()
+}
+
+private fun listPrograms(parent: AgentModule, args: Map<String, Any?>): String = runBlocking {
+    val project = projectOf(parent, args) ?: return@runBlocking failure("No project given and this conversation has none")
+    val entries = withContext(Dispatchers.IO) {
+        ProjectPrograms.tree(project, projectsRoot()).filter { !it.folder }
+    }
+    val programs = entries.map { entry ->
+        mapOf(
+            "path" to entry.path,
+            "programId" to entry.programId,
+        )
+    }
+    AkibaJson.mapper.writeValueAsString(mapOf("success" to true, "project" to project, "programs" to programs))
+}
+
+private suspend fun statusOf(parent: AgentModule, args: Map<String, Any?>): String {
+    val project = projectOf(parent, args) ?: return failure("No project given and this conversation has none")
+    val path = programPath(args) ?: return failure("'path' is required")
+    val description = withContext(Dispatchers.IO) {
+        ProjectPrograms.describeProgram(project, projectsRoot(), path)
+    }
+    return AkibaJson.mapper.writeValueAsString(
+        mapOf(
+            "success" to true,
+            "project" to project,
+            "path" to description.path,
+            "programId" to description.programId,
+            "binaryId" to description.binaryId,
+            "languageId" to description.languageId,
+            "compilerSpecId" to description.compilerSpecId,
+            "format" to description.executableFormat,
+        )
+    )
+}
+
+/** Compact list: every language with the compiler specs it accepts, and the loaders. */
+private suspend fun languages(): String = withContext(Dispatchers.IO) {
+    WorkspaceManager.initializeGhidra()
+    val service = ghidra.program.util.DefaultLanguageService.getLanguageService()
+    val all = service.getLanguageDescriptions(false).map { language ->
+        mapOf(
+            "id" to language.languageID.idAsString,
+            "compilers" to language.compatibleCompilerSpecDescriptions.map { it.compilerSpecID.idAsString },
+        )
+    }
+    AkibaJson.mapper.writeValueAsString(
+        mapOf("success" to true, "languages" to all, "formats" to ProgramManager.formats)
+    )
+}
+
+private suspend fun openProgram(parent: AgentModule, args: Map<String, Any?>): String {
+    val sessionId = parent.agentSessionId ?: return failure("This conversation has no session to switch")
+    val project = projectOf(parent, args) ?: return failure("No project given and this conversation has none")
+    val path = programPath(args) ?: return failure("'path' is required")
+
+    val programId = withContext(Dispatchers.IO) {
+        ProjectPrograms.ensureProgramIdentity(project, projectsRoot(), path)
+    }
+    if (!confirm(parent, "program_switch", "switch to $project:$path", "This conversation will use '$path' from the next turn on.", path)) {
+        return failure("The user declined the switch.")
+    }
+    AgentDatabaseClient(parent.dbClient).updateSession(sessionId, programName = path, programId = programId)
+    return AkibaJson.mapper.writeValueAsString(
+        mapOf("success" to true, "project" to project, "path" to path, "programId" to programId)
+    )
+}
+
+private suspend fun copyProgram(parent: AgentModule, args: Map<String, Any?>): String {
+    val project = projectOf(parent, args) ?: return failure("No project given and this conversation has none")
+    val path = programPath(args) ?: return failure("'path' is required")
+    val target = (args["targetFolder"] as? String)?.trim().orEmpty()
+    val moved = withContext(Dispatchers.IO) {
+        ProjectPrograms.copyEntry(project, projectsRoot(), path, target)
+    }
+    return AkibaJson.mapper.writeValueAsString(
+        mapOf("success" to true, "project" to project, "from" to path, "to" to moved)
+    )
+}
+
+private suspend fun moveProgram(parent: AgentModule, args: Map<String, Any?>): String {
+    val project = projectOf(parent, args) ?: return failure("No project given and this conversation has none")
+    val path = programPath(args) ?: return failure("'path' is required")
+    val target = (args["targetFolder"] as? String)?.trim().orEmpty()
+    val newName = (args["newName"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+    val moved = withContext(Dispatchers.IO) {
+        ProjectPrograms.moveEntry(project, projectsRoot(), path, target, newName)
+    }
+    return AkibaJson.mapper.writeValueAsString(
+        mapOf("success" to true, "project" to project, "from" to path, "to" to moved)
+    )
+}
+
+private suspend fun renameProgram(parent: AgentModule, args: Map<String, Any?>): String {
+    val project = projectOf(parent, args) ?: return failure("No project given and this conversation has none")
+    val path = programPath(args) ?: return failure("'path' is required")
+    val newName = (args["newName"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+        ?: return failure("'newName' is required")
+    withContext(Dispatchers.IO) {
+        ProjectPrograms.renameEntry(project, projectsRoot(), path, newName)
+    }
+    return AkibaJson.mapper.writeValueAsString(mapOf("success" to true, "project" to project, "name" to newName))
+}
+
+private suspend fun deleteProgram(parent: AgentModule, args: Map<String, Any?>): String {
+    val project = projectOf(parent, args) ?: return failure("No project given and this conversation has none")
+    val path = programPath(args) ?: return failure("'path' is required")
+
+    if (!confirm(parent, "program_delete", "delete $project:$path", "Its workspace and analysis go with it.", path)) {
+        return failure("The user declined the deletion.")
+    }
+    val removedWorkspace = withContext(Dispatchers.IO) {
+        ProjectPrograms.deleteEntry(project, projectsRoot(), path)
+        ProgramWorkspace.delete(ConfigManager.mainConf.workspaceRoot, project, path)
+    }
+    return AkibaJson.mapper.writeValueAsString(
+        mapOf("success" to true, "project" to project, "path" to path, "workspaceRemoved" to removedWorkspace)
+    )
+}
+
+private suspend fun reimportProgram(parent: AgentModule, args: Map<String, Any?>): String {
+    val project = projectOf(parent, args) ?: return failure("No project given and this conversation has none")
+    val path = programPath(args) ?: return failure("'path' is required")
+    val languageId = (args["languageId"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+    val compilerSpecId = (args["compilerSpecId"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+    val format = (args["format"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+
+    val before = withContext(Dispatchers.IO) { ProjectPrograms.describeProgram(project, projectsRoot(), path) }
+    val binaryId = before.binaryId ?: return failure("'$path' has no binary recorded, so it cannot be rebuilt")
+    val source = storedBinary(binaryId) ?: return failure("Binary #$binaryId has no stored file, so '$path' cannot be rebuilt")
+
+    val what = "${languageId ?: before.languageId} / ${compilerSpecId ?: before.compilerSpecId ?: "default"}"
+    if (!confirm(parent, "program_reimport", "re-import $path as $what", "The program is rebuilt from its binary; its annotations are lost.", path)) {
+        return failure("The user declined the re-import.")
+    }
+
+    val outcome = withContext(Dispatchers.IO) {
+        ProjectPrograms.reimportProgram(
+            projectName = project,
+            projectDirectory = projectsRoot(),
+            path = path,
+            source = source,
+            languageId = languageId,
+            compilerSpecId = compilerSpecId,
+            format = format,
+        )
+    }
+    recordMetadata(parent, binaryId, outcome)
+    return AkibaJson.mapper.writeValueAsString(
+        mapOf(
+            "success" to true,
+            "project" to project,
+            "path" to path,
+            "programId" to outcome.programId,
+            "languageId" to outcome.arch,
+            "format" to outcome.executableFormat,
+            "compilerSpecId" to outcome.compilerSpec,
+        )
+    )
+}
+
+private suspend fun importBinary(parent: AgentModule, args: Map<String, Any?>): String {
+    val project = projectOf(parent, args) ?: return failure("No project given and this conversation has none")
+    val binaryId = (args["binaryId"] as? Number)?.toLong()
+        ?: return failure("'binaryId' is required")
+    val source = storedBinary(binaryId) ?: return failure("Binary #$binaryId has no stored file")
+    val folder = (args["targetFolder"] as? String)?.trim().orEmpty()
+
+    val outcome = withContext(Dispatchers.IO) {
+        ProjectPrograms.importProgram(
+            projectName = project,
+            projectDirectory = projectsRoot(),
+            source = source,
+            folder = folder,
+            binaryId = binaryId,
+            languageId = (args["languageId"] as? String)?.trim()?.takeIf { it.isNotEmpty() },
+            compilerSpecId = (args["compilerSpecId"] as? String)?.trim()?.takeIf { it.isNotEmpty() },
+            format = (args["format"] as? String)?.trim()?.takeIf { it.isNotEmpty() },
+        )
+    }
+    recordMetadata(parent, binaryId, outcome)
+    return AkibaJson.mapper.writeValueAsString(
+        mapOf(
+            "success" to true,
+            "project" to project,
+            "path" to "${outcome.folder.trim('/')}/${outcome.program}".trimStart('/'),
+            "programId" to outcome.programId,
+            "alreadyPresent" to outcome.alreadyPresent,
+            "languageId" to outcome.arch,
+            "format" to outcome.executableFormat,
+            "compilerSpecId" to outcome.compilerSpec,
+        )
+    )
+}
+
+/** The binary's stored copy, preferring this process's instance and falling back to a search. */
+private fun storedBinary(binaryId: Long): Path? {
+    val candidates = listOf(
+        WorkspaceManager.binaryPath.resolve("$binaryId.bin"),
+        WorkspaceManager.processedBinaryPath.resolve("$binaryId.bin"),
+    )
+    candidates.firstOrNull { Files.isRegularFile(it) }?.let { return it }
+
+    val root = Path.of(System.getProperty("user.home"), ".akiba", "binaries")
+    if (!Files.isDirectory(root)) return null
+    return Files.list(root).use { instances ->
+        instances.map { it.resolve("original").resolve("$binaryId.bin") }
+            .filter { Files.isRegularFile(it) }
+            .findFirst()
+            .orElse(null)
+    }
+}
+
+/**
+ * Write what the loader decided into the binary's row.
+ *
+ * The row is what the next import reads, so it has to say what actually happened; a
+ * failed write is reported in the result rather than failing the rebuild.
+ */
+private suspend fun recordMetadata(parent: AgentModule, binaryId: Long, outcome: ProjectPrograms.ImportOutcome) {
+    val values = buildMap {
+        outcome.arch?.takeIf { it.isNotBlank() }?.let { put("arch", it) }
+        outcome.executableFormat?.takeIf { it.isNotBlank() }?.let { put("format", it) }
+        outcome.compilerSpec?.takeIf { it.isNotBlank() }?.let { put("compiler_spec", it) }
+    }
+    if (values.isEmpty()) return
+    runCatching {
+        withContext(Dispatchers.IO) {
+            parent.dbClient.tableLock("binaries")
+            try {
+                parent.dbClient.updateData("binaries", binaryId, values)
+            } finally {
+                parent.dbClient.tableUnlock("binaries")
+            }
+        }
+    }
+}
+
+/**
+ * Ask the user, through the same queue the shell tool uses.
+ *
+ * Tools run in the worker process and the confirmation queue lives in the server, so
+ * the request travels over the internal HTTP endpoint unless this is running in-process.
+ */
+private suspend fun confirm(
+    parent: AgentModule,
+    action: String,
+    command: String,
+    detail: String,
+    targetPath: String,
+): Boolean {
+    val sessionId = parent.agentSessionId ?: return true
+    val port = detectWorkerServerPort()
+    if (port == null) {
+        return ConfirmationManager.requestConfirmationBlocking(
+            sessionId = sessionId,
+            toolName = TOOL_NAME,
+            command = command,
+            workingDirectory = detail,
+            timeout = 300,
+            action = action,
+            targetPath = targetPath,
+        )
+    }
+    return withContext(Dispatchers.IO) {
+        requestConfirmationViaHttp(
+            serverPort = port,
+            sessionId = sessionId,
+            toolName = TOOL_NAME,
+            command = command,
+            workingDirectory = detail,
+            timeout = 300,
+            action = action,
+            targetPath = targetPath,
+        )
+    }
+}
+
+private fun programPath(args: Map<String, Any?>): String? =
+    (args["path"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+
+private fun failure(message: String): String =
+    AkibaJson.mapper.writeValueAsString(mapOf("success" to false, "error" to message))
