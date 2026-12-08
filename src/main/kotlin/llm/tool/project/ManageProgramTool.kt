@@ -191,7 +191,7 @@ private suspend fun openProgram(parent: AgentModule, args: Map<String, Any?>): S
 
     val programId = withContext(Dispatchers.IO) {
         ProjectPrograms.ensureProgramIdentity(project, projectsRoot(), path)
-    }
+    } ?: return failure("'$path' could not be opened as a program in '$project', so nothing was switched")
     if (!confirm(parent, "program_switch", "switch to $project:$path", "This conversation will use '$path' from the next turn on.", path)) {
         return failure("The user declined the switch.")
     }
@@ -253,18 +253,20 @@ private suspend fun deleteProgram(parent: AgentModule, args: Map<String, Any?>):
     val detached = detachIfOpen(project, path)
     val removedWorkspace = withContext(Dispatchers.IO) {
         try {
-            ProjectPrograms.deleteEntry(project, projectsRoot(), path)
-            ProgramWorkspace.delete(ConfigManager.mainConf.workspaceRoot, project, path)
+            val existed = ProjectPrograms.deleteEntry(project, projectsRoot(), path)
+            if (existed) ProgramWorkspace.delete(ConfigManager.mainConf.workspaceRoot, project, path)
+            existed
         } finally {
             reattach(project, detached)
         }
     }
     return AkibaJson.mapper.writeValueAsString(
         mapOf(
-            "success" to true,
+            "success" to removedWorkspace,
             "project" to project,
             "path" to path,
-            "workspaceRemoved" to removedWorkspace,
+            "deleted" to removedWorkspace,
+            "error" to if (removedWorkspace) null else "'$path' is not in '$project'; nothing was deleted",
             "note" to detachedNote(detached, path),
         )
     )

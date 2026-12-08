@@ -316,18 +316,21 @@ object ProjectPrograms {
                 runCatching { project.close(existing) }
             }
 
+            // Load the replacement first, and only then remove what it replaces. A
+            // language or format the loader cannot honour leaves the existing program
+            // untouched instead of deleting it and failing to put anything back.
+            val program = ProgramManager.loadProgram(
+                source, project, languageId = languageId, compilerSpecId = compilerSpecId, loader = loader,
+            ) ?: throw IllegalArgumentException(
+                "Ghidra could not import '${source.fileName}' as ${languageId ?: "its own choice"}"
+            )
+
             // Ghidra will not delete a file another handle still holds, so the read
             // above closed it before this point.
             file.delete()
             require(parent.getFile(fileName) == null) {
                 "Ghidra could not delete '$path' before re-importing it"
             }
-
-            val program = ProgramManager.loadProgram(
-                source, project, languageId = languageId, compilerSpecId = compilerSpecId, loader = loader,
-            ) ?: throw IllegalArgumentException(
-                "Ghidra could not import '${source.fileName}' as ${languageId ?: "its own choice"}"
-            )
             var arch: String? = null
             var format: String? = null
             var compiler: String? = null
@@ -502,6 +505,11 @@ object ProjectPrograms {
             if (folder != null) folder.setName(newName) else
                 (parent.getFile(name) ?: throw IllegalArgumentException("'$path' does not exist"))
                     .setName(newName)
+            // A rename that silently did not happen is worse than one that fails: later
+            // lookups by the new name would find nothing and the caller would not know why.
+            require(parent.getFolder(newName) != null || parent.getFile(newName) != null) {
+                "Renaming '$path' to '$newName' did not take effect"
+            }
             null
         }
     }
@@ -754,7 +762,14 @@ object ProjectPrograms {
         }
     }
 
-    fun deleteEntry(projectName: String, projectDirectory: Path, path: String) {
+    /**
+     * Delete [path] and its index row.
+     *
+     * @return false when nothing was there, which is not an error for a second click
+     *         but is worth reporting to a caller that expects to have removed something
+     */
+    fun deleteEntry(projectName: String, projectDirectory: Path, path: String): Boolean {
+        var existed = true
         try {
             mutate(projectName, projectDirectory) { root ->
                 val (parent, name) = resolveParent(root, path)
@@ -768,6 +783,7 @@ object ProjectPrograms {
             // Already gone: a second click, or a row left behind by an older build. The
             // caller wanted it gone and it is, so the remaining index row is all to fix.
             if (!(e.message ?: "").contains("does not exist")) throw e
+            existed = false
             logger.info("'{}' is already gone from '{}'; clearing its index row", path, projectName)
         }
         // The browser reads the index, not the project. Dropping the row is what the user
@@ -775,6 +791,7 @@ object ProjectPrograms {
         // and it refuses to write an empty tree, so it cannot be the only step here.
         ProjectIndex.removeEntry(projectName, projectDirectory, path)
         ProjectIndex.refresh(projectName, projectDirectory, force = true)
+        return existed
     }
 
     private fun <T> mutate(projectName: String, projectDirectory: Path, block: (DomainFolder) -> T): T =
