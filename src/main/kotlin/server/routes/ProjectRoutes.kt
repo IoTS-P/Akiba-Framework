@@ -728,7 +728,8 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
         if (indexed.isNotEmpty()) {
             // Refresh in the background when the copy is old and the project is
             // free, then answer with what is on disk now rather than last week.
-            ProjectIndex.refreshIfStale(name, projectDirectory)
+            runCatching { ProjectIndex.refreshIfStale(name, projectDirectory) }
+                .onFailure { logger.debug("[tree] refresh skipped for '$name': ${it.message}") }
             val fresh = runCatching { ProjectIndex.entries(name, projectDirectory) }
                 .getOrDefault(indexed)
             return@get call.respond(mapOf("entries" to fresh.toWireEntries(), "stale" to false))
@@ -736,7 +737,9 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
 
         // Nothing indexed yet: this is the one moment the project is opened,
         // and a busy project simply leaves the browser with an empty, stale tree.
-        val refreshed = ProjectIndex.refresh(name, projectDirectory)
+        // A project that is being written to cannot be walked; an empty, stale tree is the
+        // answer, not an error — the browser asks again when the write finishes.
+        val refreshed = runCatching { ProjectIndex.refresh(name, projectDirectory) }.getOrDefault(false)
         val rows = if (refreshed) {
             runCatching { ProjectIndex.entries(name, projectDirectory) }.getOrDefault(emptyList())
         } else {

@@ -116,7 +116,15 @@ object ProjectIndex {
         val last = lastRefresh[key] ?: 0L
         if (now - last < MIN_REFRESH_INTERVAL_MS) return false
         lastRefresh[key] = now
-        return refresh(projectName, projectDirectory)
+        return try {
+            refresh(projectName, projectDirectory)
+        } catch (e: ProjectBusyException) {
+            // Another request took the project between the check above and the open. The
+            // index stays as it was: an out-of-date tree is worth more to a reader than a
+            // lock reported as a failure.
+            lastRefresh[key] = 0L
+            false
+        }
     }
 
     /**
