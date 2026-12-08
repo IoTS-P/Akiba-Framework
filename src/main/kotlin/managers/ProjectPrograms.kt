@@ -161,7 +161,7 @@ object ProjectPrograms {
                 compilerSpec = compiler,
             )
         } finally {
-            runCatching { project?.close() }
+            release(project)
         }
 
         // The handle is released, so the index can reopen the project itself.
@@ -215,7 +215,7 @@ object ProjectPrograms {
             }
             logger.info("Repointed '{}' in '{}' at binary #{}", path, projectName, binaryId)
         } finally {
-            runCatching { project?.close() }
+            release(project)
         }
         ProjectIndex.setBinaryId(projectName, projectDirectory, path, binaryId)
     }
@@ -247,7 +247,7 @@ object ProjectPrograms {
                 runCatching { project.close(program) }
             }
         } finally {
-            runCatching { project?.close() }
+            release(project)
         }
     }
 
@@ -345,7 +345,7 @@ object ProjectPrograms {
                 compilerSpec = compiler,
             )
         } finally {
-            runCatching { project?.close() }
+            release(project)
         }
 
         ProjectIndex.refresh(projectName, projectDirectory)
@@ -434,7 +434,7 @@ object ProjectPrograms {
             project = open(projectName, projectDirectory)
             collect(project.projectData.rootFolder, "").sorted()
         } finally {
-            runCatching { project?.close() }
+            release(project)
         }
     }
 
@@ -460,7 +460,7 @@ object ProjectPrograms {
                 compareBy({ !it.folder }, { it.path })
             )
         } finally {
-            runCatching { project?.close() }
+            release(project)
         }
     }
 
@@ -777,7 +777,7 @@ object ProjectPrograms {
             project = open(projectName, projectDirectory)
             block(project, project.projectData.rootFolder)
         } finally {
-            runCatching { project?.close() }
+            release(project)
         }
         // The project is closed again, so `tree` can reopen it without hitting
         // this process's own channel lock.
@@ -823,16 +823,36 @@ object ProjectPrograms {
         return entries
     }
 
+    /**
+     * Handles lent by [WorkspaceManager], which must not be closed here.
+     *
+     * The agent's worker process holds its project open for the program it is analysing,
+     * so anything else that wants the same project has to share that handle.
+     */
+    private val borrowed: MutableSet<GhidraProject> =
+        java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap())
+
     private fun open(projectName: String, projectDirectory: Path): GhidraProject {
         // The first project access in a fresh JVM has to initialise Ghidra,
         // otherwise ToolUtils fails its static initialiser for the whole process.
         check(WorkspaceManager.initializeGhidra()) { "Ghidra application is not available" }
+        WorkspaceManager.attachedProject(projectName, projectDirectory)?.let {
+            borrowed.add(it)
+            return it
+        }
         return try {
             GhidraProject.openProject(projectDirectory.toAbsolutePath().toString(), projectName)
         } catch (e: Exception) {
             // LockException / FileInUseException both mean "somebody else has it".
             throw ProjectBusyException(projectName, ProjectLock.owner(projectDirectory, projectName), e)
         }
+    }
+
+    /** Close a project this object opened; a borrowed handle belongs to the caller. */
+    private fun release(project: GhidraProject?) {
+        if (project == null) return
+        if (borrowed.remove(project)) return
+        runCatching { project.close() }
     }
 
     private fun requireExists(projectDirectory: Path, projectName: String) {

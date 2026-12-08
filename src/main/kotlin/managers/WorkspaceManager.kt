@@ -106,6 +106,22 @@ object WorkspaceManager: Closeable {
     private var activeProjectDirectory: Path? = null
     val activeProjectName: String?
         get() = if (projectLoaded) projectName else null
+
+    /**
+     * The project this process already has open, when it is the one asked for.
+     *
+     * Ghidra grants one handle per project per process, so a caller that opens the
+     * project the agent is working in is refused outright. Returning the existing
+     * handle is both the only way in and the honest answer: it is the same project.
+     */
+    fun attachedProject(name: String, directory: Path): GhidraProject? {
+        if (!isProjectInitialized || !projectLoaded || projectName != name) return null
+        val open = activeProjectDirectory
+        if (open != null && open.toAbsolutePath().normalize() != directory.toAbsolutePath().normalize()) {
+            return null
+        }
+        return proj
+    }
     // Global language provider, we only need one
     lateinit var languageProvider: LanguageProvider
 
