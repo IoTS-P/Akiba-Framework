@@ -252,6 +252,7 @@ class AgentDatabaseClient(private val dbClient: DatabaseClient) {
         val messageIndex: Int,
         val role: String,
         val content: String?,
+        val thinking: String? = null,
         val toolCallId: String?,
         val toolName: String?,
         val toolCallArgs: String?,
@@ -269,7 +270,9 @@ class AgentDatabaseClient(private val dbClient: DatabaseClient) {
         val toolCallArgs: String? = null,
         val toolResult: String? = null,
         val tokenCount: Int? = null,
-        val inputTokenCount: Int? = null
+        val inputTokenCount: Int? = null,
+        /** The model's reasoning before it answered; shown to the reader, never replayed. */
+        val thinking: String? = null
     )
 
     /**

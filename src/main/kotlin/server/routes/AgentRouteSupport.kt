@@ -744,6 +744,7 @@ internal fun AgentDatabaseClient.MessageInfo.toMessageResponse() = AgentMessageR
     content = if (role == "tool") toolResult ?: content else content,
     createdAt = createdAt,
     toolName = if (role == "tool") toolName else null,
-    toolResult = if (role == "tool") (toolResult ?: content) else null
+    toolResult = if (role == "tool") (toolResult ?: content) else null,
+    thinking = thinking?.takeIf { it.isNotBlank() }
 )
 

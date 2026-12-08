@@ -181,7 +181,9 @@ data class AgentMessageResponse(
     val content: String?,
     val createdAt: String?,
     val toolName: String? = null,
-    val toolResult: String? = null
+    val toolResult: String? = null,
+    /** The model's reasoning before this message, when it streamed any. */
+    val thinking: String? = null
 )
 
 data class ChatRequest(

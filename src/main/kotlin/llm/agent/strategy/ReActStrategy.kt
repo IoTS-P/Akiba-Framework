@@ -79,6 +79,20 @@ class ReActStrategy : AgentStrategy {
             completion: ChatCompletion?
         ): AgentHarnessDirective {
             if (completion?.finishReason == "length") {
+                // Nothing to continue when the call never produced an answer: a reasoning
+                // model that spends the whole output budget thinking comes back empty, and
+                // "continue where you left off" makes it think it all over again.
+                if (assistantText.isBlank()) {
+                    ctx.logger.warn(
+                        "[ReAct] Output budget exhausted while reasoning (finishReason=length, no answer). " +
+                            "Asking for a direct answer instead of a continuation."
+                    )
+                    return AgentHarnessDirective.userMessage(
+                        "Your previous call hit the output length limit while you were reasoning and " +
+                            "produced no answer. Do not deliberate further: reply now, briefly, or make " +
+                            "one tool call."
+                    )
+                }
                 ctx.logger.warn("[ReAct] LLM response truncated (finishReason=length). Requesting continuation instead of ending loop.")
                 return AgentHarnessDirective.userMessage(
                     "Your previous response was truncated because it exceeded the output length limit. " +
@@ -188,7 +202,8 @@ class ReActStrategy : AgentStrategy {
             ctx.memory.addAssistantMessage(
                 assistantText,
                 tokenCount = completion.tokenUsage?.outputTokenCount,
-                inputTokenCount = completion.tokenUsage?.inputTokenCount
+                inputTokenCount = completion.tokenUsage?.inputTokenCount,
+                thinking = completion.thinking,
             )
 
             logger.info("[ReAct] Assistant (${assistantText.length} chars): ${assistantText.take(300)}...")

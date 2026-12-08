@@ -28,6 +28,8 @@ data class AgentChatMessage(
     val tokenCount: Int? = null,
     val inputTokenCount: Int? = null,
     val messageIndex: Int? = null,
+    /** The model's reasoning before this message, when the provider streamed any. */
+    val thinking: String? = null,
 )
 
 /**
@@ -57,8 +59,20 @@ interface ChatMemory : AutoCloseable {
     fun addAssistantMessage(content: String) = add("assistant", content)
 
     /** Add an assistant message with known token counts (from the LLM response). */
-    fun addAssistantMessage(content: String, tokenCount: Int?, inputTokenCount: Int? = null) =
-        add(AgentChatMessage(role = "assistant", content = content, tokenCount = tokenCount, inputTokenCount = inputTokenCount))
+    fun addAssistantMessage(
+        content: String,
+        tokenCount: Int?,
+        inputTokenCount: Int? = null,
+        thinking: String? = null,
+    ) = add(
+        AgentChatMessage(
+            role = "assistant",
+            content = content,
+            tokenCount = tokenCount,
+            inputTokenCount = inputTokenCount,
+            thinking = thinking,
+        )
+    )
 
     /** Add a system message. */
     fun addSystemMessage(content: String) = add("system", content)
@@ -308,7 +322,8 @@ class PersistentChatMemory(
                         role = message.role,
                         content = message.content,
                         tokenCount = message.tokenCount,
-                        inputTokenCount = message.inputTokenCount
+                        inputTokenCount = message.inputTokenCount,
+                        thinking = message.thinking
                     ))
                 )
             }

@@ -81,8 +81,14 @@ data class LLMConfig(
     /** Top-P nucleus sampling.  null = provider default. */
     val topP: Double? = null,
 
-    /** Maximum tokens the model may generate in a single response. Default 8K. */
-    val maxTokens: Int? = 8192,
+    /**
+     * Maximum tokens the model may generate in a single response; null leaves the
+     * provider's own limit in charge.
+     *
+     * A reasoning model spends this same budget on its thinking, so a fixed 8K cap ends
+     * the call mid-reasoning: the answer never starts and the turn looks truncated.
+     */
+    val maxTokens: Int? = null,
 
     /** Stop sequences.  null = no custom stop. */
     val stopSequences: List<String>? = null,
@@ -153,7 +159,14 @@ data class ChatCompletion(
     val finishReason: String? = null,
 
     /** Native tool calls returned by the provider (empty if none). */
-    val toolCalls: List<NativeToolCall> = emptyList()
+    val toolCalls: List<NativeToolCall> = emptyList(),
+
+    /**
+     * The model's reasoning before this answer, when the provider streams it.
+     *
+     * Kept for the reader: it is stored beside the message, never replayed to the model.
+     */
+    val thinking: String? = null
 )
 
 /**

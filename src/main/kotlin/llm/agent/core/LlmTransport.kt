@@ -272,6 +272,7 @@ class LlmTransport(
         logger.info("[StreamingDiag] invokeChatStreaming starting (session=$sessionId, provider=${client.config.provider}, model=${client.config.modelName})")
 
         val textBuffer = StringBuilder()
+        val thinkingBuffer = StringBuilder()
         var finalChunk: org.iotsplab.akiba.llm.client.ChatChunk? = null
 
         // Open the generation before any text arrives: the bus clears the
@@ -316,6 +317,7 @@ class LlmTransport(
                         )
                     }
                 } else if (chunk.isThinking) {
+                    thinkingBuffer.append(chunk.delta)
                     if (thinkingLogged.not()) {
                         thinkingLogged = true
                         logger.info("[StreamingDiag] thinking chunk received (session=$sessionId, first=${chunk.delta.length} chars)")
@@ -445,6 +447,7 @@ class LlmTransport(
             model = client.config.modelName,
             finishReason = final.finishReason,
             toolCalls = final.toolCalls,
+            thinking = thinkingBuffer.toString().ifBlank { null },
         )
     }
 
