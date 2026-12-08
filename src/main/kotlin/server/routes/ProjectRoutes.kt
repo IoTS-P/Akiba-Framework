@@ -49,6 +49,7 @@ import org.iotsplab.akiba.managers.ProjectLock
 import org.iotsplab.akiba.managers.ProjectLockOwner
 import org.iotsplab.akiba.managers.ProgramWorkspace
 import org.iotsplab.akiba.managers.ProgramManager
+import org.iotsplab.akiba.managers.ImportFailedException
 import org.iotsplab.akiba.managers.ProjectPrograms
 import org.iotsplab.akiba.server.db.RecordsRepository
 import org.iotsplab.akiba.server.db.ServerDatabase
@@ -153,6 +154,12 @@ data class ImportProgramRequest(
     val asName: String? = null,
     /** Load address for a raw image; ignored by loaders that carry their own. */
     val baseAddress: String? = null,
+    /** Overrides the binary's recorded language, for a one-off read (e.g. as raw data). */
+    val languageId: String? = null,
+    /** Overrides the binary's recorded compiler spec. */
+    val compilerSpecId: String? = null,
+    /** Overrides the binary's recorded format. */
+    val format: String? = null,
 )
 
 /** Body of `POST /projects/{name}/programs/reimport`. */
@@ -1055,9 +1062,12 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
                 folder = req.folder,
                 asName = req.asName?.takeIf { it.isNotBlank() } ?: originalName,
                 binaryId = binaryId,
-                languageId = binary.arch?.takeIf { it.isNotBlank() },
-                compilerSpecId = binary.compilerSpec?.takeIf { it.isNotBlank() },
-                format = binary.format?.takeIf { it.isNotBlank() },
+                languageId = req.languageId?.takeIf { it.isNotBlank() }
+                    ?: binary.arch?.takeIf { it.isNotBlank() },
+                compilerSpecId = req.compilerSpecId?.takeIf { it.isNotBlank() }
+                    ?: binary.compilerSpec?.takeIf { it.isNotBlank() },
+                format = req.format?.takeIf { it.isNotBlank() }
+                    ?: binary.format?.takeIf { it.isNotBlank() },
                 baseAddress = req.baseAddress?.takeIf { it.isNotBlank() },
             )
             // What the loader decided is the authoritative metadata for the file:
@@ -1075,6 +1085,12 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
                 "format" to outcome.executableFormat,
                 "compilerSpec" to outcome.compilerSpec,
             ))
+        } catch (e: ImportFailedException) {
+            call.respond(
+                HttpStatusCode.BadRequest,
+                mapOf("error" to (e.message ?: "Import failed"),
+                    "code" to if (e.headerless) "no_load_spec" else "import_failed"),
+            )
         } catch (e: IllegalArgumentException) {
             call.respond(HttpStatusCode.BadRequest, mapOf("error" to (e.message ?: "Import failed")))
         } catch (e: Exception) {
@@ -1184,6 +1200,12 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
                     "format" to outcome.executableFormat,
                     "compilerSpec" to outcome.compilerSpec,
                 )
+            )
+        } catch (e: ImportFailedException) {
+            call.respond(
+                HttpStatusCode.BadRequest,
+                mapOf("error" to (e.message ?: "Re-import failed"),
+                    "code" to if (e.headerless) "no_load_spec" else "import_failed"),
             )
         } catch (e: IllegalArgumentException) {
             call.respond(HttpStatusCode.BadRequest, mapOf("error" to (e.message ?: "Re-import failed")))

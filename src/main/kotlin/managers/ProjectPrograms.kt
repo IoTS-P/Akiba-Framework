@@ -19,6 +19,17 @@ private val logger: Logger = LogManager.getLogger("ProjectPrograms")
  * "busy" instead. The Projects browser therefore reads [ProjectIndex], and
  * this object refreshes that index whenever it had a project open anyway.
  */
+/**
+ * An import the loader refused.
+ *
+ * [reason] is Ghidra's own wording; [headerless] says whether nothing matched, which is
+ * the one case where the file can still be read — as raw data, at a chosen address.
+ */
+class ImportFailedException(message: String, val reason: String) :
+    IllegalArgumentException(message) {
+    val headerless: Boolean = reason.contains("No load spec found", ignoreCase = true)
+}
+
 object ProjectPrograms {
 
     data class CopyOutcome(
@@ -121,11 +132,11 @@ object ProjectPrograms {
                 )
                 program = ProgramManager.loadProgram(source, project, onFailure = { reason = it })
             }
-            program ?: throw IllegalArgumentException(
+            program ?: throw ImportFailedException(
                 "Ghidra could not import '${source.fileName}': ${reason ?: "no loader matched"}" +
                     if (configured) ". The recorded settings did not help, and detection did not either." else
-                        ". This file has no header Ghidra recognises; choose its language and format, " +
-                        "and for a raw image give the address it is loaded at."
+                        ". Nothing in the file says what it is; it can still be read as raw data.",
+                reason ?: "no loader matched",
             )
             var arch: String? = null
             var format: String? = null
@@ -330,9 +341,10 @@ object ProjectPrograms {
             val program = ProgramManager.loadProgram(
                 source, project, languageId = languageId, compilerSpecId = compilerSpecId, loader = loader,
                 baseAddress = baseAddress, onFailure = { reason = it },
-            ) ?: throw IllegalArgumentException(
+            ) ?: throw ImportFailedException(
                 "Ghidra could not import '${source.fileName}' as " +
-                    "${languageId ?: "its own choice"}: ${reason ?: "no loader matched"}"
+                    "${languageId ?: "its own choice"}: ${reason ?: "no loader matched"}",
+                reason ?: "no loader matched",
             )
 
             // Ghidra will not delete a file another handle still holds, so the read
