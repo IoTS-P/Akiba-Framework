@@ -37,8 +37,20 @@ fun Route.languageRoutes() {
         WorkspaceManager.initializeGhidra()
             .let { ok -> if (ok) describeLanguages(null, null, MAX_LANGUAGES).size else -1 }
     }.onSuccess {
-        if (it >= 0) languageLog.info("[languages] the catalogue holds {} languages", it)
-        else languageLog.warn("[languages] Ghidra did not initialize, so the catalogue is empty")
+        if (it >= 0) {
+            languageLog.info("[languages] the catalogue holds {} languages", it)
+            // The dropdown filters by processor, so the spellings matter: log them once.
+            val processors = runCatching {
+                DefaultLanguageService.getLanguageService()
+                    .getLanguageDescriptions(false)
+                    .map { it.processor }
+                    .distinct()
+                    .sorted()
+            }.getOrDefault(emptyList())
+            languageLog.info("[languages] processors: {}", processors.joinToString(", "))
+        } else {
+            languageLog.warn("[languages] Ghidra did not initialize, so the catalogue is empty")
+        }
     }.onFailure {
         languageLog.warn("[languages] the catalogue is unavailable: {}", it.message)
     }
@@ -59,6 +71,10 @@ fun Route.languageRoutes() {
                 mapOf("error" to "Could not read the language catalogue: ${e.message}"),
             )
         }
+        languageLog.info(
+            "[languages] answered {} entries (processor={}, q={}, limit={})",
+            languages.size, processor ?: "-", query ?: "-", limit
+        )
         call.respond(mapOf("languages" to languages))
     }
 
