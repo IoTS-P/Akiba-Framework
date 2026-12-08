@@ -1106,6 +1106,7 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
         } catch (e: IllegalArgumentException) {
             call.respond(HttpStatusCode.BadRequest, mapOf("error" to (e.message ?: "Cannot read the program")))
         } catch (e: Exception) {
+            importLog.warn("[program] cannot describe '{}' in '{}': {}", path, projectName, e.toString(), e)
             val (status, body) = errorPayload(e)
             call.respond(status, body)
         }
