@@ -76,6 +76,8 @@ object ProjectPrograms {
         languageId: String? = null,
         compilerSpecId: String? = null,
         format: String? = null,
+        /** Load address for a raw image, as the user would give it to Ghidra. */
+        baseAddress: String? = null,
     ): ImportOutcome {
         require(Files.isRegularFile(source)) { "Binary file '${source.fileName}' is missing" }
         requireExists(projectDirectory, projectName)
@@ -107,19 +109,23 @@ object ProjectPrograms {
             // unimportable, hence the fallback to detection just below.
             val loader = format?.let { ProgramManager.loaderFor(it) }
             val configured = !languageId.isNullOrBlank() || !compilerSpecId.isNullOrBlank() || loader != null
+            var reason: String? = null
             var program = ProgramManager.loadProgram(
                 source, project, languageId = languageId, compilerSpecId = compilerSpecId, loader = loader,
+                baseAddress = baseAddress, onFailure = { reason = it },
             )
             if (program == null && configured) {
                 logger.warn(
-                    "Import of '{}' as {}/{}/{} failed; retrying with detection",
-                    source.fileName, languageId, compilerSpecId, format,
+                    "Import of '{}' as {}/{}/{} failed ({}); retrying with detection",
+                    source.fileName, languageId, compilerSpecId, format, reason,
                 )
-                program = ProgramManager.loadProgram(source, project)
+                program = ProgramManager.loadProgram(source, project, onFailure = { reason = it })
             }
             program ?: throw IllegalArgumentException(
-                "Ghidra could not import '${source.fileName}'" +
-                    if (configured) " with the recorded settings, nor with detection" else ""
+                "Ghidra could not import '${source.fileName}': ${reason ?: "no loader matched"}" +
+                    if (configured) ". The recorded settings did not help, and detection did not either." else
+                        ". This file has no header Ghidra recognises; choose its language and format, " +
+                        "and for a raw image give the address it is loaded at."
             )
             var arch: String? = null
             var format: String? = null
@@ -288,6 +294,7 @@ object ProjectPrograms {
         languageId: String? = null,
         compilerSpecId: String? = null,
         format: String? = null,
+        baseAddress: String? = null,
     ): ImportOutcome {
         require(Files.isRegularFile(source)) { "The stored binary for '$path' is missing" }
         val loader = format?.let {
@@ -319,10 +326,13 @@ object ProjectPrograms {
             // Load the replacement first, and only then remove what it replaces. A
             // language or format the loader cannot honour leaves the existing program
             // untouched instead of deleting it and failing to put anything back.
+            var reason: String? = null
             val program = ProgramManager.loadProgram(
                 source, project, languageId = languageId, compilerSpecId = compilerSpecId, loader = loader,
+                baseAddress = baseAddress, onFailure = { reason = it },
             ) ?: throw IllegalArgumentException(
-                "Ghidra could not import '${source.fileName}' as ${languageId ?: "its own choice"}"
+                "Ghidra could not import '${source.fileName}' as " +
+                    "${languageId ?: "its own choice"}: ${reason ?: "no loader matched"}"
             )
 
             // Ghidra will not delete a file another handle still holds, so the read

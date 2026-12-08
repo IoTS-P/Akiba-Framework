@@ -151,6 +151,8 @@ data class ImportProgramRequest(
     val binaryId: String,
     val folder: String = "",
     val asName: String? = null,
+    /** Load address for a raw image; ignored by loaders that carry their own. */
+    val baseAddress: String? = null,
 )
 
 /** Body of `POST /projects/{name}/programs/reimport`. */
@@ -162,6 +164,8 @@ data class ReimportProgramRequest(
     val compilerSpecId: String? = null,
     /** Loader to import with, e.g. `Raw Binary`; null lets Ghidra pick the format. */
     val format: String? = null,
+    /** Where a raw image sits in memory, e.g. `0x08000000`. */
+    val baseAddress: String? = null,
 )
 
 /** Body of `POST /projects/{name}/folders` and `PATCH /projects/{name}/entries`. */
@@ -1054,6 +1058,7 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
                 languageId = binary.arch?.takeIf { it.isNotBlank() },
                 compilerSpecId = binary.compilerSpec?.takeIf { it.isNotBlank() },
                 format = binary.format?.takeIf { it.isNotBlank() },
+                baseAddress = req.baseAddress?.takeIf { it.isNotBlank() },
             )
             // What the loader decided is the authoritative metadata for the file:
             // record it on the binary so the Files page and the next import agree
@@ -1164,6 +1169,7 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
                 languageId = req.languageId?.takeIf { it.isNotBlank() },
                 compilerSpecId = req.compilerSpecId?.takeIf { it.isNotBlank() },
                 format = req.format?.takeIf { it.isNotBlank() },
+                baseAddress = req.baseAddress?.takeIf { it.isNotBlank() },
             )
             val recorded = recordDetectedMetadata(instance, binaryId, outcome)
 

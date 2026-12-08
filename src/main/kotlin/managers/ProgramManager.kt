@@ -51,6 +51,8 @@ import sun.misc.Signal
 
 /** Where ignored failures are reported for this file. */
 private val swallowedLog = LogManager.getLogger("ProgramManager")
+/** For failures the user will see; [swallowedLog] is for ones that are meant to pass. */
+private val logger = LogManager.getLogger(ProgramManager::class.java)
 
 object ProgramManager {
     private val db: DatabaseClient get() = DatabaseClient.global!!
@@ -841,6 +843,13 @@ object ProgramManager {
         languageId: String? = null,
         compilerSpecId: String? = null,
         loader: Class<out Loader>? = null,
+        /**
+         * Where a raw image sits in memory. Ghidra's binary loader has no other way to
+         * know: without it every raw dump fails with "No load spec found".
+         */
+        baseAddress: String? = null,
+        /** Called with Ghidra's own words when there is no program to return. */
+        onFailure: ((String) -> Unit)? = null,
     ): Program? {
         val builder = ProgramLoader.builder()
             .source(path.toFile())
@@ -859,16 +868,24 @@ object ProgramManager {
         if (loader != null) {
             builder.loaders(loader)
         }
+        if (!baseAddress.isNullOrBlank()) {
+            builder.addLoaderArg("baseAddr", baseAddress)
+        }
 
         val loadResults = try {
             builder.load()
         } catch (e: Exception) {
-            swallowedLog.warn("loadProgram: {}", e.message)
+            // The reason a file will not load is the whole point of the failure: a caller
+            // that only learns "no" cannot tell a wrong language from a locked file.
+            val reason = e.message ?: e.toString()
+            logger.warn("loadProgram '{}' as {}: {}", path.fileName, languageId ?: "auto", reason)
+            onFailure?.invoke(reason)
             return null
         }
 
         val primary = loadResults.getPrimary() ?: run {
             loadResults.close()
+            onFailure?.invoke("the loader produced nothing")
             return null
         }
         val program = primary.getDomainObject(project)

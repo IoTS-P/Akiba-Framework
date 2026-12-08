@@ -68,6 +68,12 @@ fun ManageProgramTool(parent: AgentModule): Tool = Tool(
         ToolParameter("binaryId", "integer", "Binary from the file library, for import.", required = false),
         ToolParameter("languageId", "string", "Language to import as, e.g. 'ARM:LE:32:v8'.", required = false),
         ToolParameter("compilerSpecId", "string", "Compiler spec of that language, e.g. 'gcc'.", required = false),
+        ToolParameter(
+            "baseAddress", "string",
+            "Load address for a raw image, e.g. '0x08000000'. A raw dump has no header, so " +
+                "Ghidra cannot place it without one and refuses to import it at all.",
+            required = false,
+        ),
         ToolParameter("format", "string", "Loader to force, e.g. 'Raw Binary'.", required = false),
     ),
     // The same call twice in a row never means two imports.
@@ -93,8 +99,8 @@ private val allowedArgs: Map<String, Set<String>> = mapOf(
     "move" to setOf("project", "path", "targetFolder", "newName"),
     "rename" to setOf("project", "path", "newName"),
     "delete" to setOf("project", "path"),
-    "reimport" to setOf("project", "path", "languageId", "compilerSpecId", "format"),
-    "import" to setOf("project", "binaryId", "targetFolder", "languageId", "compilerSpecId", "format"),
+    "reimport" to setOf("project", "path", "languageId", "compilerSpecId", "format", "baseAddress"),
+    "import" to setOf("project", "binaryId", "targetFolder", "languageId", "compilerSpecId", "format", "baseAddress"),
 )
 
 private suspend fun runManageProgram(parent: AgentModule, args: Map<String, Any?>): String {
@@ -302,6 +308,7 @@ private suspend fun reimportProgram(parent: AgentModule, args: Map<String, Any?>
                 languageId = languageId,
                 compilerSpecId = compilerSpecId,
                 format = format,
+                baseAddress = (args["baseAddress"] as? String)?.trim()?.takeIf { it.isNotEmpty() },
             )
         } finally {
             reattach(project, detached)
@@ -339,6 +346,7 @@ private suspend fun importBinary(parent: AgentModule, args: Map<String, Any?>): 
             languageId = (args["languageId"] as? String)?.trim()?.takeIf { it.isNotEmpty() },
             compilerSpecId = (args["compilerSpecId"] as? String)?.trim()?.takeIf { it.isNotEmpty() },
             format = (args["format"] as? String)?.trim()?.takeIf { it.isNotEmpty() },
+            baseAddress = (args["baseAddress"] as? String)?.trim()?.takeIf { it.isNotEmpty() },
         )
     }
     recordMetadata(parent, binaryId, outcome)

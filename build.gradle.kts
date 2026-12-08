@@ -103,6 +103,18 @@ application {
     mainClass.set("org.iotsplab.akiba.Main")
 }
 
+// An upgrade replaces this whole directory, so the web interface has to travel with it;
+// otherwise a release installs a new server behind an old dist.
+distributions {
+    main {
+        contents {
+            from(rootProject.layout.projectDirectory.dir("subprojects/akiba_frontend/dist")) {
+                into("frontend")
+            }
+        }
+    }
+}
+
 // The generated launcher lists every jar by name, so anything added to lib/ later —
 // a new module jar, a new scripting dependency — is invisible to it. A wildcard keeps
 // the launcher working as long as the jar sits in lib/.
