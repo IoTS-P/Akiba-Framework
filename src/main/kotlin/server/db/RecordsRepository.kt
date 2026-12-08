@@ -78,6 +78,20 @@ class RecordsRepository(private val config: ServerDbConfig) {
         mapOf("id" to id, "tables" to tables)
     }
 
+    /**
+     * The id of the binary whose checksum is [checksum], or null.
+     *
+     * A program can outlive the row it was imported from; the file's checksum is what
+     * still ties the two together, so a re-import can find its way back to a row.
+     */
+    fun findBinaryByChecksum(instance: String, checksum: String): Long? =
+        connect(instance).use { conn ->
+            conn.prepareStatement("SELECT id FROM binaries WHERE checksum = ? LIMIT 1").use { stmt ->
+                stmt.setString(1, checksum)
+                stmt.executeQuery().use { rs -> if (rs.next()) rs.getLong(1) else null }
+            }
+        }
+
     /** Several columns of one row; each value is validated exactly as [write] does. */
     fun writeAll(instance: String, table: String, id: Long, values: Map<String, String>) {
         values.forEach { (column, value) -> write(instance, table, id, column, value) }

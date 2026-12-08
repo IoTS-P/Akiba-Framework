@@ -48,6 +48,7 @@ import org.iotsplab.akiba.managers.ProjectIndex
 import org.iotsplab.akiba.managers.ProjectLock
 import org.iotsplab.akiba.managers.ProjectLockOwner
 import org.iotsplab.akiba.managers.ProgramWorkspace
+import org.iotsplab.akiba.managers.ProgramManager
 import org.iotsplab.akiba.managers.ProjectPrograms
 import org.iotsplab.akiba.server.db.RecordsRepository
 import org.iotsplab.akiba.server.db.ServerDatabase
@@ -1057,9 +1058,10 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
             // What the loader decided is the authoritative metadata for the file:
             // record it on the binary so the Files page and the next import agree
             // with the program that now exists.
-            recordDetectedMetadata(instance, binaryId, outcome)
+            val recorded = recordDetectedMetadata(instance, binaryId, outcome)
 
             call.respond(mapOf(
+                "metadataRecorded" to recorded,
                 "target" to targetProject,
                 "program" to outcome.program,
                 "folder" to outcome.folder,
@@ -1159,13 +1161,24 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
                 compilerSpecId = req.compilerSpecId?.takeIf { it.isNotBlank() },
                 format = req.format?.takeIf { it.isNotBlank() },
             )
-            recordDetectedMetadata(instance, binaryId, outcome)
+            // A row that disappeared leaves the program pointing at nothing; the file's
+            // checksum can find the row that replaced it.
+            var recorded = recordDetectedMetadata(instance, binaryId, outcome)
+            var effectiveBinaryId = binaryId
+            if (!recorded) {
+                relinkByChecksum(instance, binaryId, outcome, projectName, root, req.path)?.let {
+                    recorded = true
+                    effectiveBinaryId = it
+                }
+            }
 
             call.respond(
                 mapOf(
                     "program" to outcome.program,
                     "folder" to outcome.folder,
                     "programId" to outcome.programId,
+                    "metadataRecorded" to recorded,
+                    "binaryId" to effectiveBinaryId,
                     "arch" to outcome.arch,
                     "format" to outcome.executableFormat,
                     "compilerSpec" to outcome.compilerSpec,
@@ -1926,15 +1939,17 @@ private val importLog = LogManager.getLogger("ProjectRoutes")
  * here is logged rather than raised — the import itself succeeded, and the
  * metadata can be corrected from the Files page afterwards.
  */
-private fun recordDetectedMetadata(instance: String, binaryId: Long, outcome: ProjectPrograms.ImportOutcome) {
-    if (outcome.alreadyPresent) return
-    val values = buildMap {
-        outcome.arch?.takeIf { it.isNotBlank() }?.let { put("arch", it) }
-        outcome.executableFormat?.takeIf { it.isNotBlank() }?.let { put("format", it) }
-        outcome.compilerSpec?.takeIf { it.isNotBlank() }?.let { put("compiler_spec", it) }
-    }
-    if (values.isEmpty()) return
-    runCatching {
+private fun metadataValues(outcome: ProjectPrograms.ImportOutcome): Map<String, String> = buildMap {
+    outcome.arch?.takeIf { it.isNotBlank() }?.let { put("arch", it) }
+    outcome.executableFormat?.takeIf { it.isNotBlank() }?.let { put("format", it) }
+    outcome.compilerSpec?.takeIf { it.isNotBlank() }?.let { put("compiler_spec", it) }
+}
+
+private fun recordDetectedMetadata(instance: String, binaryId: Long, outcome: ProjectPrograms.ImportOutcome): Boolean {
+    if (outcome.alreadyPresent) return false
+    val values = metadataValues(outcome)
+    if (values.isEmpty()) return false
+    return runCatching {
         RecordsRepository(ServerDatabase.config).writeAll(instance, "binaries", binaryId, values)
     }.onSuccess {
         importLog.info(
@@ -1942,6 +1957,42 @@ private fun recordDetectedMetadata(instance: String, binaryId: Long, outcome: Pr
             binaryId, values["arch"], values["format"], values["compiler_spec"]
         )
     }.onFailure {
+        // A program can outlive the row it was imported from; say so rather than pretend.
         importLog.warn("[import] could not record metadata for binary #$binaryId: ${it.message}")
-    }
+    }.isSuccess
+}
+
+/**
+ * Find the row this program should really point at.
+ *
+ * A program outlives the row it was imported from whenever that row is deleted, and
+ * the checksum of the stored file is what still ties them together. When exactly one
+ * row carries it, the program is repointed and its new metadata recorded there.
+ *
+ * @return the id it was repointed to, or null when nothing could be found
+ */
+private fun relinkByChecksum(
+    instance: String,
+    missingId: Long,
+    outcome: ProjectPrograms.ImportOutcome,
+    projectName: String,
+    projectDirectory: java.nio.file.Path,
+    path: String,
+): Long? {
+    val stored = java.nio.file.Path.of(
+        System.getProperty("user.home"), ".akiba", "binaries", instance, "original", "$missingId.bin"
+    )
+    if (!Files.isRegularFile(stored)) return null
+
+    val checksum = runCatching { ProgramManager.getFileMD5Checksum(stored) }.getOrNull() ?: return null
+    val repository = RecordsRepository(ServerDatabase.config)
+    val found = runCatching { repository.findBinaryByChecksum(instance, checksum) }.getOrNull() ?: return null
+    if (found == missingId) return null
+
+    runCatching { repository.writeAll(instance, "binaries", found, metadataValues(outcome)) }
+        .onFailure { importLog.warn("[import] relink wrote no metadata for binary #$found: ${it.message}") }
+    runCatching { ProjectPrograms.reassignBinary(projectName, projectDirectory, path, found) }
+        .onFailure { importLog.warn("[import] relink could not repoint '$path': ${it.message}") }
+    importLog.info("[import] '$path' relinked from binary #{} to #{} by checksum", missingId, found)
+    return found
 }

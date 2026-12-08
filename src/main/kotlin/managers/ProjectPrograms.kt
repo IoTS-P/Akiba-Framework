@@ -140,7 +140,7 @@ object ProjectPrograms {
                     // toolchain string, and this is the only place the answer is known.
                     arch = runCatching { program.languageID.toString() }.getOrNull()
                     format = runCatching { program.executableFormat }.getOrNull()
-                    compiler = runCatching { program.compiler }.getOrNull()
+                    compiler = runCatching { program.compilerSpec.compilerSpecID.idAsString }.getOrNull()
                 } finally {
                     program.endTransaction(txId, true)
                 }
@@ -184,6 +184,41 @@ object ProjectPrograms {
         val compilerSpecId: String?,
         val executableFormat: String?,
     )
+
+    /**
+     * Point a program at another `binaries` row.
+     *
+     * Used when the row it was imported from disappeared but the same file is still
+     * recorded under a new id: the program is the same file, so the link is repairable.
+     */
+    fun reassignBinary(
+        projectName: String,
+        projectDirectory: Path,
+        path: String,
+        binaryId: Long,
+    ) {
+        requireExists(projectDirectory, projectName)
+        var project: GhidraProject? = null
+        try {
+            project = open(projectName, projectDirectory)
+            val (parent, name) = resolveParent(project.projectData.rootFolder, path)
+            val program = project.openProgram(parent.pathname, name, true)
+            try {
+                val txId = program.startTransaction("relink binary")
+                try {
+                    ProgramIdentity.setBinaryId(program, binaryId)
+                } finally {
+                    program.endTransaction(txId, true)
+                }
+            } finally {
+                runCatching { project.close(program) }
+            }
+            logger.info("Repointed '{}' in '{}' at binary #{}", path, projectName, binaryId)
+        } finally {
+            runCatching { project?.close() }
+        }
+        ProjectIndex.setBinaryId(projectName, projectDirectory, path, binaryId)
+    }
 
     /**
      * Read one program's identity and language without changing it.
@@ -290,7 +325,7 @@ object ProjectPrograms {
                     binaryId?.takeIf { it > 0 }?.let { ProgramIdentity.setBinaryId(program, it) }
                     arch = runCatching { program.languageID.toString() }.getOrNull()
                     format = runCatching { program.executableFormat }.getOrNull()
-                    compiler = runCatching { program.compiler }.getOrNull()
+                    compiler = runCatching { program.compilerSpec.compilerSpecID.idAsString }.getOrNull()
                 } finally {
                     program.endTransaction(txId, true)
                 }
