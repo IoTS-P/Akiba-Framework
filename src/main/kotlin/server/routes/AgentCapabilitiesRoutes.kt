@@ -7,6 +7,7 @@ import io.ktor.server.routing.get
 import org.iotsplab.akiba.data.database.AgentDatabaseClient
 import org.iotsplab.akiba.llm.agent.builder.AgentBuilderComponents
 import org.iotsplab.akiba.llm.agent.core.LLM_RETRY_BACKOFF_MS
+import org.iotsplab.akiba.llm.agent.profile.AgentProfile
 import org.iotsplab.akiba.llm.client.LLM_ATTEMPT_TIMEOUT_MS
 import org.iotsplab.akiba.llm.skill.SkillManager
 import org.iotsplab.akiba.utils.AkibaJson
@@ -21,7 +22,10 @@ private const val DEFAULT_ITERATIONS = 10
  * The payload behind the settings panel: what a conversation can use, and what it may not
  * change. Split out from the route so the shape can be checked without a server.
  */
-internal fun capabilitiesPayload(scripts: List<AgentDatabaseClient.ScriptInfo>): Map<String, Any?> {
+internal fun capabilitiesPayload(
+    scripts: List<AgentDatabaseClient.ScriptInfo>,
+    profile: AgentProfile = AgentProfile.BUILT_IN,
+): Map<String, Any?> {
     val tools = AgentBuilderComponents.toolDescriptors.values
         .sortedBy { it.name }
         .map { descriptor ->
@@ -30,6 +34,8 @@ internal fun capabilitiesPayload(scripts: List<AgentDatabaseClient.ScriptInfo>):
                 "risk" to descriptor.risk,
                 "capabilities" to descriptor.capabilities.sorted(),
                 "description" to descriptor.description,
+                // Whether the profile on this conversation lets the model call it.
+                "enabled" to profile.allowsTool(descriptor.name),
             )
         }
 
@@ -42,6 +48,7 @@ internal fun capabilitiesPayload(scripts: List<AgentDatabaseClient.ScriptInfo>):
                 "name" to info.name,
                 "description" to info.description,
                 "files" to info.files.size,
+                "enabled" to profile.allowsSkill(info.id),
             )
         }
 
@@ -51,6 +58,7 @@ internal fun capabilitiesPayload(scripts: List<AgentDatabaseClient.ScriptInfo>):
             "name" to script.name,
             "description" to (script.description ?: ""),
             "language" to (script.language ?: "kotlin"),
+            "enabled" to profile.allowsScript(script.name),
         )
     }
 
@@ -79,6 +87,13 @@ internal fun capabilitiesPayload(scripts: List<AgentDatabaseClient.ScriptInfo>):
     )
 
     return mapOf(
+        "profile" to mapOf(
+            "assetId" to profile.assetId,
+            "name" to profile.name,
+            "toolsAllow" to profile.toolsAllow.sorted(),
+            "skillsAllow" to profile.skillsAllow.sorted(),
+            "scriptsAllow" to profile.scriptsAllow.sorted(),
+        ),
         "tools" to tools,
         "skills" to skills,
         "scripts" to scriptRows,
@@ -94,6 +109,8 @@ internal fun Route.agentCapabilitiesRoutes(daemonHost: String, daemonPort: Int) 
     get("/agent/capabilities") {
         val instance = call.requireInstanceHeader() ?: return@get
 
+        val sessionId = call.parameters["sessionId"]?.takeIf { it.isNotBlank() }
+
         // The library lives in the database, so a daemon hiccup must not blank the panel.
         val scripts: List<AgentDatabaseClient.ScriptInfo> = try {
             withDaemonSession(daemonHost, daemonPort, instance) { db ->
@@ -103,9 +120,23 @@ internal fun Route.agentCapabilitiesRoutes(daemonHost: String, daemonPort: Int) 
             emptyList()
         }
 
+        // What this conversation may use: its profile, or the built-in default when it has none.
+        val profile = sessionId?.let { id ->
+            try {
+                withDaemonSession(daemonHost, daemonPort, instance) { db ->
+                    val client = AgentDatabaseClient(db)
+                    val profileId = client.getSession(id).profileId ?: return@withDaemonSession AgentProfile.BUILT_IN
+                    val asset = client.getAsset(profileId) ?: return@withDaemonSession AgentProfile.BUILT_IN
+                    AgentProfile.fromMeta(asset.assetId, asset.name, asset.meta)
+                }
+            } catch (e: Exception) {
+                AgentProfile.BUILT_IN
+            }
+        } ?: AgentProfile.BUILT_IN
+
         // Nested maps through ContentNegotiation have bitten this codebase before
         // (/api/languages), so the JSON is built here where a test can see it.
-        val payload = AkibaJson.mapper.writeValueAsString(capabilitiesPayload(scripts))
+        val payload = AkibaJson.mapper.writeValueAsString(capabilitiesPayload(scripts, profile))
         call.respondText(payload, ContentType.Application.Json)
     }
 }

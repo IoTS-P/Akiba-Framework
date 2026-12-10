@@ -1,10 +1,11 @@
 package org.iotsplab.akiba.llm.tool.analysis
 
+import org.iotsplab.akiba.llm.agent.profile.AgentProfile
 import org.iotsplab.akiba.llm.skill.SkillManager
 import org.iotsplab.akiba.llm.tool.core.Tool
 import org.iotsplab.akiba.llm.tool.core.ToolParameter
 
-fun SearchSkillTool(username: String? = null): Tool = Tool(
+fun SearchSkillTool(username: String? = null, profile: AgentProfile = AgentProfile.BUILT_IN): Tool = Tool(
     name = "search_skill",
     description = buildString {
         appendLine("Search or list installed user skills without reading file contents.")
@@ -20,7 +21,8 @@ fun SearchSkillTool(username: String? = null): Tool = Tool(
     val user = username ?: "akiba"
     val query = firstStringArg(args, "query", "keyword", "q")
     val exactSkillId = firstStringArg(args, "skillId", "skill", "id")
-    val skills = SkillManager.listSkills(user)
+    // A profile may narrow the library; the rest of the skills are not shown at all.
+    val skills = SkillManager.listSkills(user).filter { profile.allowsSkill(it.id) }
     val filtered = skills.filter { skill ->
         val matchesExact = exactSkillId == null || skill.id.equals(exactSkillId, ignoreCase = true)
         val matchesQuery = query == null || skill.matchesSkillQuery(query)
@@ -55,7 +57,7 @@ fun SearchSkillTool(username: String? = null): Tool = Tool(
     }
 }
 
-fun ReadSkillTool(username: String? = null): Tool = Tool(
+fun ReadSkillTool(username: String? = null, profile: AgentProfile = AgentProfile.BUILT_IN): Tool = Tool(
     name = "read_skill",
     description = buildString {
         appendLine("Read a file from an installed skill package.")
@@ -76,6 +78,9 @@ fun ReadSkillTool(username: String? = null): Tool = Tool(
     val user = username ?: "akiba"
     val skillId = firstStringArg(args, "skillId", "skill", "id")
         ?: return@Tool "Tool argument error for 'read_skill': missing required parameter 'skillId'. Use search_skill to find skill ids."
+    if (!profile.allowsSkill(skillId)) {
+        return@Tool "Skill '$skillId' is not enabled for this conversation. Call search_skill to see what is."
+    }
     val requestedPath = firstStringArg(args, "path", "file", "fileName", "filename")
     val defaultedToInstructions = requestedPath == null
     val path = requestedPath ?: "instructions.md"

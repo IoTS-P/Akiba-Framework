@@ -731,6 +731,7 @@ internal fun SessionInfo.toResponse(
     lifecycle = lifecycle,
     runtimeState = runtimeState,
     closingReason = closingReason,
+    profileId = profileId,
     errorMessage = if (runtimeState == "error" || status == "error") closingReason else null,
     pendingConfirmation = pendingConfirmation,
     pendingUserChoice = pendingUserChoice,

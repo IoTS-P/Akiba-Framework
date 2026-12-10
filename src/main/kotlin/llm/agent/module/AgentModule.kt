@@ -41,6 +41,7 @@ import org.iotsplab.akiba.llm.memory.inMemoryChatMemory
 import org.iotsplab.akiba.llm.memory.persistentChatMemory
 import org.iotsplab.akiba.llm.skill.SkillManager
 import org.iotsplab.akiba.llm.skill.SkillManager.SkillInfo
+import org.iotsplab.akiba.llm.agent.profile.AgentProfile
 import org.iotsplab.akiba.llm.tool.core.BuiltInTools
 import org.iotsplab.akiba.llm.tool.core.Tool
 import org.iotsplab.akiba.llm.tool.core.ToolRegistry
@@ -100,6 +101,12 @@ abstract class AgentModule(
      * showing the user a modal).
      */
     var agentSessionId: String? = null
+
+    /**
+     * What this conversation may do. Read from its profile at the start of every turn, so a
+     * change made in the settings panel takes effect on the next turn rather than mid-run.
+     */
+    var agentProfile: AgentProfile = AgentProfile.BUILT_IN
 
     /**
      * A conversation keeps its files in `<workspaceRoot>/<project>/sessions/<id>/`, beside the
@@ -1041,7 +1048,12 @@ abstract class AgentModule(
             BuiltInTools.registerAll(toolRegistry, this, agentDbClient, toolUsername())
         }
 
-        logger.info("Agent tools: ${toolRegistry.names()}")
+        // The profile's tool list is the limit: filtering here means the model never sees the
+        // tools it may not use, which no prompt can undo.
+        val profile = agentProfile
+        toolRegistry.retain { profile.allowsTool(it.name) }
+
+        logger.info("Agent tools (profile '${profile.name}'): ${toolRegistry.names()}")
 
         // 6. Build agent with transcript writer
         val strategy = agentStrategy()

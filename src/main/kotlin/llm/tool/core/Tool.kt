@@ -288,6 +288,19 @@ class ToolRegistry {
         tools.forEach { register(it) }
     }
 
+    /**
+     * Keep only the tools [predicate] accepts.
+     *
+     * Used once, right after registration, so a profile decides what the model can even see:
+     * a tool that is not registered cannot be called, whatever the prompt says.
+     */
+    fun retain(predicate: (Tool) -> Boolean) {
+        val rejected = tools.values.filterNot(predicate).map { it.name }
+        if (rejected.isEmpty()) return
+        rejected.forEach { tools.remove(it) }
+        cachedSpecs = null
+    }
+
     /** Look up a tool by name. */
     fun get(name: String): Tool? = tools[name]
 

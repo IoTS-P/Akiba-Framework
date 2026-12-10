@@ -60,6 +60,8 @@ data class AgentSessionResponse(
     val createdAt: String?,
     val updatedAt: String?,
     val parentSessionId: String? = null,
+    /** Profile this conversation runs on; null is the built-in default. */
+    val profileId: String? = null,
     val totalInputTokens: Int = 0,
     val totalOutputTokens: Int = 0,
     /**

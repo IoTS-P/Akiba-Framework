@@ -1,6 +1,7 @@
 package routes
 
 import org.iotsplab.akiba.data.database.AgentDatabaseClient
+import org.iotsplab.akiba.llm.agent.profile.AgentProfile
 import org.iotsplab.akiba.server.routes.capabilitiesPayload
 import org.iotsplab.akiba.utils.AkibaJson
 import org.junit.jupiter.api.Test
@@ -29,6 +30,23 @@ class CapabilitiesPayloadTest {
         createdAt = "2026-12-10T00:00:00Z",
         finishedAt = null,
     )
+
+    @Test
+    fun `the payload says which profile is in force and what it allows`() {
+        val profile = AgentProfile.fromMeta(
+            "asset-1",
+            "Read only",
+            """{"tools":{"allow":["run_script"]}}""",
+        )
+        val root = AkibaJson.mapper.readTree(
+            AkibaJson.mapper.writeValueAsString(capabilitiesPayload(emptyList(), profile))
+        )
+
+        assertEquals("asset-1", root.path("profile").path("assetId").asText())
+        val tools = root.path("tools").associateBy { it.path("name").asText() }
+        assertEquals(true, tools.getValue("run_script").path("enabled").asBoolean())
+        assertEquals(false, tools.getValue("run_shell").path("enabled").asBoolean())
+    }
 
     @Test
     fun `the payload serialises with tools, skills, scripts and limits`() {
