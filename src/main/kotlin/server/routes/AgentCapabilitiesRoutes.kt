@@ -90,9 +90,10 @@ internal fun capabilitiesPayload(
         "profile" to mapOf(
             "assetId" to profile.assetId,
             "name" to profile.name,
-            "toolsAllow" to profile.toolsAllow.sorted(),
-            "skillsAllow" to profile.skillsAllow.sorted(),
-            "scriptsAllow" to profile.scriptsAllow.sorted(),
+            // Null means "no restriction"; the panel shows every entry ticked then.
+            "toolsAllow" to profile.toolsAllow?.sorted(),
+            "skillsAllow" to profile.skillsAllow?.sorted(),
+            "scriptsAllow" to profile.scriptsAllow?.sorted(),
         ),
         "tools" to tools,
         "skills" to skills,

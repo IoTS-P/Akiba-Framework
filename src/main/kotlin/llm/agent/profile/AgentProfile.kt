@@ -6,9 +6,12 @@ import org.iotsplab.akiba.utils.AkibaJson
 /**
  * What a conversation is allowed to do, read from its profile asset.
  *
- * Empty means "everything the build offers": a profile that says nothing about tools is not a
- * profile that forbids them. Filtering happens when the tools are registered, never in the
- * prompt — an instruction the model can ignore is not a limit.
+ * A missing list means "everything the build offers"; an empty list means "nothing". The two
+ * are different: unticking every tool is a decision, and reading it back as "no restriction"
+ * made the ticks impossible to save.
+ *
+ * Filtering happens when the tools are registered, never in the prompt — an instruction the
+ * model can ignore is not a limit.
  */
 data class AgentProfile(
     /** Asset id of the profile, or null for the built-in default. */
@@ -16,19 +19,19 @@ data class AgentProfile(
     val name: String = DEFAULT_NAME,
     val modelName: String? = null,
     val maxIterations: Int? = null,
-    val toolsAllow: Set<String> = emptySet(),
-    val skillsAllow: Set<String> = emptySet(),
-    val scriptsAllow: Set<String> = emptySet(),
+    val toolsAllow: Set<String>? = null,
+    val skillsAllow: Set<String>? = null,
+    val scriptsAllow: Set<String>? = null,
 ) {
-    fun allowsTool(name: String): Boolean = toolsAllow.isEmpty() || name in toolsAllow
+    fun allowsTool(name: String): Boolean = toolsAllow == null || name in toolsAllow
 
-    fun allowsSkill(id: String): Boolean = skillsAllow.isEmpty() || id in skillsAllow
+    fun allowsSkill(id: String): Boolean = skillsAllow == null || id in skillsAllow
 
-    fun allowsScript(name: String): Boolean = scriptsAllow.isEmpty() || name in scriptsAllow
+    fun allowsScript(name: String): Boolean = scriptsAllow == null || name in scriptsAllow
 
     /** The names this profile would remove from the built-in set, for the panel to show. */
     fun hiddenTools(allNames: Collection<String>): List<String> =
-        if (toolsAllow.isEmpty()) emptyList() else allNames.filterNot { it in toolsAllow }
+        toolsAllow?.let { allow -> allNames.filterNot { it in allow } } ?: emptyList()
 
     companion object {
         const val DEFAULT_NAME = "Built-in default"
@@ -57,9 +60,12 @@ data class AgentProfile(
             )
         }
 
-        private fun namesIn(node: JsonNode): Set<String> =
-            if (!node.isArray) emptySet()
-            else node.mapNotNull { it.takeIf { n -> n.isTextual }?.asText()?.trim()?.takeIf { s -> s.isNotEmpty() } }
+        /** Null when the key is absent (no restriction), a set when it is present. */
+        private fun namesIn(node: JsonNode): Set<String>? {
+            if (node.isMissingNode || node.isNull) return null
+            if (!node.isArray) return null
+            return node.mapNotNull { it.takeIf { n -> n.isTextual }?.asText()?.trim()?.takeIf { s -> s.isNotEmpty() } }
                 .toSet()
+        }
     }
 }

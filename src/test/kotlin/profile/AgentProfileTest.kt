@@ -47,6 +47,15 @@ class AgentProfileTest {
     }
 
     @Test
+    fun `an explicitly empty list allows nothing`() {
+        // Unticking every skill is a decision, not the absence of one.
+        val profile = AgentProfile.fromMeta("id", "Nothing", """{"skills":{"allow":[]}}""")
+
+        assertTrue(profile.allowsTool("run_script"), "tools were not mentioned, so they stay open")
+        assertFalse(profile.allowsSkill("anything"))
+    }
+
+    @Test
     fun `a broken meta falls back to the built-in default`() {
         val profile = AgentProfile.fromMeta("id", "Broken", "{not json")
 
