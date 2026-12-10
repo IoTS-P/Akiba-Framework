@@ -35,6 +35,8 @@ data class CreateAgentSessionRequest(
 data class SessionPatchRequest(
     val sessionName: String? = null,
     val programName: String? = null,
+    /** Profile to run on; an empty string puts the conversation back on the built-in default. */
+    val profileId: String? = null,
 )
 
 data class AgentSessionResponse(

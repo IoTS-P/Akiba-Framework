@@ -50,6 +50,8 @@ class AgentDatabaseClient(private val dbClient: DatabaseClient) {
         val lifecycle: String? = null,
         val runtimeState: String? = null,
         val closingReason: String? = null,
+        /** Asset id of the profile this conversation runs on; null means the built-in default. */
+        val profileId: String? = null,
     )
 
     /**
@@ -102,6 +104,95 @@ class AgentDatabaseClient(private val dbClient: DatabaseClient) {
             mapper.readValue<SessionInfo>(response.second)
         else
             throw DatabaseClient.DatabaseDaemonException(response.first, response.first.description)
+    }
+
+    // ============================================================
+    //  Agent assets: prompts, strategies, hooks, templates, profiles
+    // ============================================================
+
+    /** One asset as the library lists it (the body is fetched separately). */
+    data class AssetSummary(
+        val assetId: String,
+        val kind: String,
+        val name: String,
+        val description: String = "",
+        val bodyLength: Int = 0,
+        /** JSON object, as text: a profile's references live here. */
+        val meta: String = "{}",
+        val createdAt: String? = null,
+        val updatedAt: String? = null,
+    )
+
+    /** One asset in full. */
+    data class AssetInfo(
+        val assetId: String,
+        val kind: String,
+        val name: String,
+        val description: String = "",
+        val body: String = "",
+        val meta: String = "{}",
+        val createdAt: String? = null,
+        val updatedAt: String? = null,
+    )
+
+    /** Assets of one kind, newest first. */
+    @Throws(DatabaseClient.DatabaseDaemonException::class)
+    fun listAssets(kind: String? = null, limit: Int = 100, offset: Int = 0): List<AssetSummary> = runBlocking {
+        val body = mapOf("kind" to kind, "limit" to limit, "offset" to offset)
+        val response = dbClient.post("/asset/list", body)
+        if (response.first == HttpStatusCode.OK) {
+            mapper.readValue<List<AssetSummary>>(response.second)
+        } else {
+            throw DatabaseClient.DatabaseDaemonException(response.first, response.first.description)
+        }
+    }
+
+    /** One asset in full, or null when the id names nothing. */
+    @Throws(DatabaseClient.DatabaseDaemonException::class)
+    fun getAsset(assetId: String): AssetInfo? = runBlocking {
+        val response = dbClient.post("/asset/get", mapOf("assetId" to assetId))
+        when (response.first) {
+            HttpStatusCode.OK -> mapper.readValue<AssetInfo>(response.second)
+            HttpStatusCode.NotFound -> null
+            else -> throw DatabaseClient.DatabaseDaemonException(response.first, response.first.description)
+        }
+    }
+
+    /** Save an asset, by id or by (kind, name), and return its id. */
+    @Throws(DatabaseClient.DatabaseDaemonException::class)
+    fun saveAsset(
+        kind: String,
+        name: String,
+        description: String = "",
+        body: String = "",
+        meta: String = "{}",
+        assetId: String? = null,
+    ): String = runBlocking {
+        val payload = mapOf(
+            "assetId" to assetId,
+            "kind" to kind,
+            "name" to name,
+            "description" to description,
+            "body" to body,
+            "meta" to meta,
+        )
+        val response = dbClient.post("/asset/save", payload)
+        if (response.first == HttpStatusCode.OK) {
+            mapper.readTree(response.second).path("assetId").asText()
+        } else {
+            throw DatabaseClient.DatabaseDaemonException(response.first, response.first.description)
+        }
+    }
+
+    /** Delete an asset; returns how many rows went. */
+    @Throws(DatabaseClient.DatabaseDaemonException::class)
+    fun deleteAsset(assetId: String): Int = runBlocking {
+        val response = dbClient.post("/asset/delete", mapOf("assetId" to assetId))
+        if (response.first == HttpStatusCode.OK) {
+            mapper.readTree(response.second).path("deleted").asInt()
+        } else {
+            throw DatabaseClient.DatabaseDaemonException(response.first, response.first.description)
+        }
     }
 
     /** A session attached to a project/program, as far as a move cares. */
@@ -227,7 +318,8 @@ class AgentDatabaseClient(private val dbClient: DatabaseClient) {
         modelName: String? = null,
         transcript: String? = null,
         programName: String? = null,
-        programId: String? = null
+        programId: String? = null,
+        profileId: String? = null
     ) = runBlocking {
         val body = mapOf(
             "sessionId" to sessionId,
@@ -236,7 +328,8 @@ class AgentDatabaseClient(private val dbClient: DatabaseClient) {
             "modelName" to modelName,
             "transcript" to transcript,
             "programName" to programName,
-            "programId" to programId
+            "programId" to programId,
+            "profileId" to profileId
         )
         val response = dbClient.post("/agent/session/update", body)
         if (response.first != HttpStatusCode.OK)

@@ -242,9 +242,11 @@ internal fun Route.agentHumanRoutes(daemonHost: String, daemonPort: Int) {
             return@patch call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing session id"))
         }
         val req = call.receive<SessionPatchRequest>()
-        if (req.sessionName == null && req.programName == null) {
+        if (req.sessionName == null && req.programName == null && req.profileId == null) {
             return@patch call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Nothing to update"))
         }
+        // An empty string means "back to the built-in default", which the daemon stores as null.
+        val profileId = req.profileId?.let { it.trim().ifEmpty { null } }
         val name = req.sessionName?.trim()?.takeIf { it.isNotEmpty() }
         val targetProgram = req.programName?.trim()?.takeIf { it.isNotEmpty() }
         try {
@@ -272,6 +274,7 @@ internal fun Route.agentHumanRoutes(daemonHost: String, daemonPort: Int) {
                     sessionName = name,
                     programName = targetProgram,
                     programId = targetProgramId,
+                    profileId = profileId,
                 )
             }
             val info = withDaemonSession(daemonHost, daemonPort, instance) { dbClient ->
