@@ -245,8 +245,9 @@ internal fun Route.agentHumanRoutes(daemonHost: String, daemonPort: Int) {
         if (req.sessionName == null && req.programName == null && req.profileId == null) {
             return@patch call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Nothing to update"))
         }
-        // An empty string means "back to the built-in default", which the daemon stores as null.
-        val profileId = req.profileId?.let { it.trim().ifEmpty { null } }
+        // An empty string means "back to the built-in default" and is passed through as such:
+        // null would mean "leave it alone", which is a different request.
+        val profileId = req.profileId?.trim()
         val name = req.sessionName?.trim()?.takeIf { it.isNotEmpty() }
         val targetProgram = req.programName?.trim()?.takeIf { it.isNotEmpty() }
         try {

@@ -5,6 +5,7 @@ import org.apache.logging.log4j.LogManager
 import kotlin.system.measureTimeMillis
 import kotlinx.coroutines.runBlocking
 import org.iotsplab.akiba.data.database.AgentDatabaseClient
+import org.iotsplab.akiba.llm.agent.profile.AgentProfile
 import org.iotsplab.akiba.llm.tool.core.Tool
 import org.iotsplab.akiba.llm.tool.core.ToolCallParser
 import org.iotsplab.akiba.llm.tool.core.ToolDedupStrategy
@@ -42,6 +43,8 @@ private val swallowedLog = LogManager.getLogger("ScriptLibraryTool")
 fun ScriptLibraryTool(
     parent: AkibaModule,
     agentDbClient: AgentDatabaseClient,
+    /** The conversation's profile: a script outside its allow list is not shown and not run. */
+    profile: AgentProfile = AgentProfile.BUILT_IN,
     /**
      * Additional binary ids (beyond the module's own [AkibaModule.id])
      * that scripts may target via the optional `binaryId` parameter —
@@ -149,16 +152,18 @@ fun ScriptLibraryTool(
     when (action) {
         "search" -> {
             val keyword = (args["keyword"] as? String)?.trim() ?: ""
-            searchScripts(agentDbClient, keyword)
+            searchScripts(agentDbClient, keyword, profile)
         }
         "read" -> {
             val scriptName = args["scriptName"] as? String
                 ?: return@Tool "Error: 'scriptName' parameter is required for 'read' action"
+            if (!profile.allowsScript(scriptName)) return@Tool notEnabled(scriptName)
             readScript(agentDbClient, scriptName)
         }
         "run" -> {
             val scriptName = args["scriptName"] as? String
                 ?: return@Tool "Error: 'scriptName' parameter is required for 'run' action"
+            if (!profile.allowsScript(scriptName)) return@Tool notEnabled(scriptName)
 
             // Accept `parameters` as either an object/map (the canonical form)
             // or a JSON string (some LLMs serialize nested objects as strings).
@@ -378,9 +383,17 @@ private fun readScript(agentDbClient: AgentDatabaseClient, scriptName: String): 
     return sb.toString()
 }
 
-private fun searchScripts(agentDbClient: AgentDatabaseClient, keyword: String): String {
+private fun notEnabled(scriptName: String) =
+    "Script '$scriptName' is not enabled for this conversation. " +
+        "Use action=search to see which scripts a profile leaves available."
+
+private fun searchScripts(
+    agentDbClient: AgentDatabaseClient,
+    keyword: String,
+    profile: AgentProfile,
+): String {
     // Also load user-saved scripts from the database
-    val allScripts = loadDbLibraryScripts(agentDbClient)
+    val allScripts = loadDbLibraryScripts(agentDbClient).filter { profile.allowsScript(it.name) }
 
     val matches = if (keyword.isEmpty()) {
         allScripts

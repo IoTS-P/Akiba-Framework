@@ -64,7 +64,7 @@ object BuiltInTools {
         ReadHistoryToolCallTool(agentDbClient),
         SearchHistoryToolCallsTool(agentDbClient),
         ListModulesTool(),
-        ScriptLibraryTool(parent, agentDbClient),
+        ScriptLibraryTool(parent, agentDbClient, parent.agentProfile),
         SearchSkillTool(username, parent.agentProfile),
         ReadSkillTool(username, parent.agentProfile),
         RunScriptTool(parent, agentDbClient),
