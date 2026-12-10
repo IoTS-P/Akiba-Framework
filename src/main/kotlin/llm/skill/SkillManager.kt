@@ -19,9 +19,11 @@ object SkillManager {
     private const val MAX_FILE_BYTES = 5L * 1024 * 1024
     private const val MAX_FILES = 300
 
+    /** A skill may carry the bytes it talks about, not just prose about them. */
     private val allowedExtensions = setOf(
         "md", "markdown", "json", "txt", "yaml", "yml",
-        "kt", "kts", "py", "js", "ts", "sh"
+        "kt", "kts", "py", "js", "ts", "sh",
+        "bin", "hex", "ihex", "elf", "csv", "map"
     )
 
     data class SkillFileInfo(
