@@ -121,22 +121,33 @@ internal fun Route.agentCapabilitiesRoutes(daemonHost: String, daemonPort: Int) 
         }
 
         // What this conversation may use: its profile, or the built-in default when it has none.
+        // A failure here used to look exactly like "this conversation has no profile", which
+        // sent the panel back to the default and hid the reason; it is reported now.
+        var profileError: String? = null
         val profile = sessionId?.let { id ->
             try {
                 withDaemonSession(daemonHost, daemonPort, instance) { db ->
                     val client = AgentDatabaseClient(db)
-                    val profileId = client.getSession(id).profileId ?: return@withDaemonSession AgentProfile.BUILT_IN
-                    val asset = client.getAsset(profileId) ?: return@withDaemonSession AgentProfile.BUILT_IN
+                    val boundId = client.getSession(id).profileId
+                        ?: return@withDaemonSession AgentProfile.BUILT_IN
+                    val asset = client.getAsset(boundId)
+                    if (asset == null) {
+                        profileError = "The conversation's profile $boundId no longer exists."
+                        return@withDaemonSession AgentProfile.BUILT_IN
+                    }
                     AgentProfile.fromMeta(asset.assetId, asset.name, asset.meta)
                 }
             } catch (e: Exception) {
+                profileError = e.message ?: e.javaClass.simpleName
                 AgentProfile.BUILT_IN
             }
         } ?: AgentProfile.BUILT_IN
 
         // Nested maps through ContentNegotiation have bitten this codebase before
         // (/api/languages), so the JSON is built here where a test can see it.
-        val payload = AkibaJson.mapper.writeValueAsString(capabilitiesPayload(scripts, profile))
+        val body = capabilitiesPayload(scripts, profile).toMutableMap()
+        body["profileError"] = profileError
+        val payload = AkibaJson.mapper.writeValueAsString(body)
         call.respondText(payload, ContentType.Application.Json)
     }
 }
