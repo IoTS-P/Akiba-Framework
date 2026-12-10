@@ -70,46 +70,8 @@ abstract class AkibaScript(
      */
     abstract suspend fun execute()
 
-    /**
-     * Runs [execute] inside one transaction, unless the script opened one itself.
-     *
-     * One transaction per run is what makes a run undoable as a unit — the same thing the
-     * desktop does with Ctrl+Z — and it means a script that throws leaves no half-applied
-     * changes behind: the transaction is aborted.
-     */
     final override suspend fun startProcess() {
         clearOutput()
-        val target = program
-        if (target == null || target.getCurrentTransactionInfo() != null) {
-            execute()
-            return
-        }
-        val tx = target.startTransaction("script ${this::class.simpleName}")
-        var committed = false
-        try {
-            execute()
-            committed = true
-        } finally {
-            runCatching { target.endTransaction(tx, committed) }
-        }
-    }
-
-    /**
-     * Takes back the last change recorded on the program.
-     *
-     * Only usable while no transaction is open — Ghidra cannot undo inside one — so a
-     * script that wants to undo the run before it has to do it outside [execute].
-     */
-    fun undoLast(): Boolean {
-        val target = program ?: return false
-        if (target.getCurrentTransactionInfo() != null || !target.canUndo()) return false
-        return runCatching { target.undo(); true }.getOrDefault(false)
-    }
-
-    /** Replays the change [undoLast] took back. */
-    fun redoLast(): Boolean {
-        val target = program ?: return false
-        if (target.getCurrentTransactionInfo() != null || !target.canRedo()) return false
-        return runCatching { target.redo(); true }.getOrDefault(false)
+        execute()
     }
 }

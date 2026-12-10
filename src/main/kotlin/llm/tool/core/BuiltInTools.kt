@@ -8,8 +8,9 @@ import org.iotsplab.akiba.llm.tool.analysis.QueryModuleDataTool
 import org.iotsplab.akiba.llm.tool.analysis.ReadSkillTool
 import org.iotsplab.akiba.llm.tool.analysis.IdentifyArchitectureTool
 import org.iotsplab.akiba.llm.tool.analysis.RunModuleTool
+import org.iotsplab.akiba.llm.tool.analysis.RegisterScriptTool
+import org.iotsplab.akiba.llm.tool.analysis.RegisterSkillTool
 import org.iotsplab.akiba.llm.tool.analysis.RunScriptTool
-import org.iotsplab.akiba.llm.tool.analysis.UndoProgramTool
 import org.iotsplab.akiba.llm.tool.analysis.ScriptLibraryTool
 import org.iotsplab.akiba.llm.tool.analysis.SearchSkillTool
 import org.iotsplab.akiba.llm.tool.coordination.AgentBuilderAlternativesTool
@@ -67,7 +68,8 @@ object BuiltInTools {
         SearchSkillTool(username),
         ReadSkillTool(username),
         RunScriptTool(parent, agentDbClient),
-        UndoProgramTool(parent),
+        RegisterSkillTool(username, parent),
+        RegisterScriptTool(parent, agentDbClient),
         QueryGhidraAPITool(),
         RunShellTool(parent),
         AskUserChoiceTool(parent),
