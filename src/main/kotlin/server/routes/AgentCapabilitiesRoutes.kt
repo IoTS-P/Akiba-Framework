@@ -1,0 +1,111 @@
+package org.iotsplab.akiba.server.routes
+
+import io.ktor.http.ContentType
+import io.ktor.server.response.respondText
+import io.ktor.server.routing.Route
+import io.ktor.server.routing.get
+import org.iotsplab.akiba.data.database.AgentDatabaseClient
+import org.iotsplab.akiba.llm.agent.builder.AgentBuilderComponents
+import org.iotsplab.akiba.llm.agent.core.LLM_RETRY_BACKOFF_MS
+import org.iotsplab.akiba.llm.client.LLM_ATTEMPT_TIMEOUT_MS
+import org.iotsplab.akiba.llm.skill.SkillManager
+import org.iotsplab.akiba.utils.AkibaJson
+
+/** Whose skills count: the service account, which is the one the tools read for. */
+private const val SKILL_OWNER = "akiba"
+
+/** Default ReAct budget; a module may raise it, the settings panel shows the base. */
+private const val DEFAULT_ITERATIONS = 10
+
+/**
+ * The payload behind the settings panel: what a conversation can use, and what it may not
+ * change. Split out from the route so the shape can be checked without a server.
+ */
+internal fun capabilitiesPayload(scripts: List<AgentDatabaseClient.ScriptInfo>): Map<String, Any?> {
+    val tools = AgentBuilderComponents.toolDescriptors.values
+        .sortedBy { it.name }
+        .map { descriptor ->
+            mapOf(
+                "name" to descriptor.name,
+                "risk" to descriptor.risk,
+                "capabilities" to descriptor.capabilities.sorted(),
+                "description" to descriptor.description,
+            )
+        }
+
+    val skills = runCatching { SkillManager.listSkills(SKILL_OWNER) }
+        .getOrElse { emptyList() }
+        .sortedBy { it.id }
+        .map { info ->
+            mapOf(
+                "id" to info.id,
+                "name" to info.name,
+                "description" to info.description,
+                "files" to info.files.size,
+            )
+        }
+
+    val scriptRows = scripts.sortedBy { it.name }.map { script ->
+        mapOf(
+            "id" to script.id,
+            "name" to script.name,
+            "description" to (script.description ?: ""),
+            "language" to (script.language ?: "kotlin"),
+        )
+    }
+
+    // The numbers the framework enforces on every turn: shown, never configured.
+    val limits = listOf(
+        mapOf(
+            "label" to "Streaming attempt",
+            "value" to "${LLM_ATTEMPT_TIMEOUT_MS / 1000}s",
+            "note" to "An attempt that sends nothing for this long is abandoned and retried.",
+        ),
+        mapOf(
+            "label" to "Retries",
+            "value" to LLM_RETRY_BACKOFF_MS.joinToString(" / ") { "${it / 1000}s" },
+            "note" to "After the last one the error goes up the agent tree.",
+        ),
+        mapOf(
+            "label" to "Iterations",
+            "value" to DEFAULT_ITERATIONS.toString(),
+            "note" to "Per agent; a module may raise it.",
+        ),
+        mapOf(
+            "label" to "Compaction",
+            "value" to "min(75% of window, window − 32K)",
+            "note" to "Applied before every prompt; it cannot be switched off.",
+        ),
+    )
+
+    return mapOf(
+        "tools" to tools,
+        "skills" to skills,
+        "scripts" to scriptRows,
+        "limits" to limits,
+    )
+}
+
+/**
+ * Read-only for now: the panel that shows this is the first step towards editable agent
+ * profiles, and seeing the real list is more useful than a design document.
+ */
+internal fun Route.agentCapabilitiesRoutes(daemonHost: String, daemonPort: Int) {
+    get("/agent/capabilities") {
+        val instance = call.requireInstanceHeader() ?: return@get
+
+        // The library lives in the database, so a daemon hiccup must not blank the panel.
+        val scripts: List<AgentDatabaseClient.ScriptInfo> = try {
+            withDaemonSession(daemonHost, daemonPort, instance) { db ->
+                AgentDatabaseClient(db).listScripts(limit = 200)
+            }
+        } catch (e: Exception) {
+            emptyList()
+        }
+
+        // Nested maps through ContentNegotiation have bitten this codebase before
+        // (/api/languages), so the JSON is built here where a test can see it.
+        val payload = AkibaJson.mapper.writeValueAsString(capabilitiesPayload(scripts))
+        call.respondText(payload, ContentType.Application.Json)
+    }
+}

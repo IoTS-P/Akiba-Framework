@@ -296,6 +296,118 @@ object AgentBuilderComponents {
             capabilities = setOf("READ_CATALOG"),
             childEligible = true,
             description = "List agent construction components and templates."
+        ),
+        ToolDescriptor(
+            name = "identify_architecture",
+            risk = "low",
+            capabilities = setOf("READ_FS", "RUN_MODULE"),
+            childEligible = true,
+            description = "Detect architecture, format and toolchain of the current binary."
+        ),
+        ToolDescriptor(
+            name = "list_sub_agents",
+            risk = "low",
+            capabilities = setOf("READ_SESSION"),
+            childEligible = false,
+            description = "List the child agents this session has spawned, with their state."
+        ),
+        ToolDescriptor(
+            name = "await_multiple_children",
+            risk = "medium",
+            capabilities = setOf("READ_SESSION"),
+            childEligible = false,
+            description = "Wait for several child agents and collect their results."
+        ),
+        ToolDescriptor(
+            name = "get_agent_status",
+            risk = "low",
+            capabilities = setOf("READ_SESSION"),
+            childEligible = true,
+            description = "Report one session's runtime state and stop reason."
+        ),
+        ToolDescriptor(
+            name = "search_history_tool_calls",
+            risk = "low",
+            capabilities = setOf("READ_SESSION"),
+            childEligible = true,
+            description = "Search past tool calls by name or text across sessions."
+        ),
+        ToolDescriptor(
+            name = "register_skill",
+            risk = "medium",
+            capabilities = setOf("WRITE_FS"),
+            childEligible = false,
+            description = "Save a reusable skill (a folder or a Markdown body) after the user approves."
+        ),
+        ToolDescriptor(
+            name = "register_script",
+            risk = "medium",
+            capabilities = setOf("WRITE_DB"),
+            childEligible = false,
+            description = "Save a Kotlin script to the shared library after the user approves."
+        ),
+        ToolDescriptor(
+            name = "ask_user_choice",
+            risk = "low",
+            capabilities = setOf("ASK_HUMAN"),
+            childEligible = false,
+            description = "Ask the reader to pick an answer or type one."
+        ),
+        ToolDescriptor(
+            name = "manage_program",
+            risk = "high",
+            capabilities = setOf("WRITE_FS", "WRITE_DB", "DELETE"),
+            childEligible = false,
+            description = "List, copy, move, rename, delete, re-import programs, or pick the one in use."
+        ),
+        ToolDescriptor(
+            name = "read_workspace_file",
+            risk = "low",
+            capabilities = setOf("READ_FS"),
+            childEligible = true,
+            description = "Read a file under the conversation workspace."
+        ),
+        ToolDescriptor(
+            name = "write_workspace_file",
+            risk = "medium",
+            capabilities = setOf("WRITE_FS"),
+            childEligible = true,
+            description = "Create or overwrite a file under the conversation workspace."
+        ),
+        ToolDescriptor(
+            name = "list_workspace_dir",
+            risk = "low",
+            capabilities = setOf("READ_FS"),
+            childEligible = true,
+            description = "List a directory of the conversation workspace."
+        ),
+        ToolDescriptor(
+            name = "create_workspace_dir",
+            risk = "low",
+            capabilities = setOf("WRITE_FS"),
+            childEligible = true,
+            description = "Create a directory under the conversation workspace."
+        ),
+        ToolDescriptor(
+            name = "move_workspace_file",
+            risk = "low",
+            capabilities = setOf("WRITE_FS"),
+            childEligible = true,
+            description = "Move or rename a workspace file."
+        ),
+        ToolDescriptor(
+            name = "delete_workspace_file",
+            risk = "medium",
+            capabilities = setOf("DELETE"),
+            childEligible = false,
+            description = "Delete a workspace file or an empty directory."
+        ),
+        ToolDescriptor(
+            name = "grep_workspace",
+            risk = "low",
+            capabilities = setOf("READ_FS"),
+            childEligible = true,
+            description = "Search the workspace for a pattern."
         )
     ).associateBy { it.name }
 
