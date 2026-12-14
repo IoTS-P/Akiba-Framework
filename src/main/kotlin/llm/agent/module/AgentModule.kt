@@ -1400,15 +1400,28 @@ abstract class AgentModule(
         )
     }
 
+    /**
+     * The prompt a turn runs with: role, then the rules, then the profile's own additions.
+     *
+     * A profile may replace the role and the workflow — the default role pins the agent to
+     * binary analysis, which is not every use of it. It may not drop the protocol block: the
+     * parser depends on that tool-call shape, so a profile that rewrote the workflow silently
+     * loses the ability to call tools. That block is restated here instead.
+     */
     private fun resolveSystemPrompt(): String {
-        val base = agentSystemPrompt
-        val rules = agentRules ?: AgentPrompts.DEFAULT_AGENT_RULES
-        val composed = if (rules.isBlank()) base else "$base\n\n$rules"
-        // The profile adds to the prompt rather than replacing it: the framework's own rules
-        // are what keep tool calls well-formed, and a profile should not be able to drop them.
+        val role = agentProfile.role?.trim().takeUnless { it.isNullOrEmpty() } ?: agentSystemPrompt
+        val profileWorkflow = agentProfile.workflow?.trim()?.takeIf { it.isNotEmpty() }
+        val workflow = profileWorkflow ?: (agentRules ?: AgentPrompts.DEFAULT_AGENT_RULES)
         val extra = agentProfile.systemPrompt?.trim().orEmpty()
-        return if (extra.isEmpty()) composed else "$composed\n\n## Conversation profile\n\n$extra"
+
+        return buildString {
+            append(role)
+            if (profileWorkflow != null) append("\n\n").append(AgentPrompts.PROTOCOL_RULES)
+            if (workflow.isNotBlank()) append("\n\n").append(workflow)
+            if (extra.isNotEmpty()) append("\n\n## Conversation profile\n\n").append(extra)
+        }
     }
+
 
     private fun resolveMaxIterations(): Int {
         // A profile that names a budget wins over the module's own: it is the only place a

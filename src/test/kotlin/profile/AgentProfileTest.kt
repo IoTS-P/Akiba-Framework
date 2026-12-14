@@ -85,6 +85,20 @@ class AgentProfileTest {
     }
 
     @Test
+    fun `a profile may replace the role and the workflow`() {
+        val profile = AgentProfile.fromMeta(
+            "id",
+            "Triage",
+            """{"role":"You triage firmware images.","workflow":"Check the vector table first."}""",
+        )
+
+        assertEquals("You triage firmware images.", profile.role)
+        assertEquals("Check the vector table first.", profile.workflow)
+        // Blank text means "keep the built-in", not "use an empty prompt".
+        assertEquals(null, AgentProfile.fromMeta("id", "Blank", """{"role":"   "}""")?.role)
+    }
+
+    @Test
     fun `the registry drops what the profile forbids`() {
         val registry = ToolRegistry()
         registry.register(Tool("run_script", "runs") { "" })

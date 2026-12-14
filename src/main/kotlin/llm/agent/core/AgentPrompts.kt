@@ -52,6 +52,30 @@ object AgentPrompts {
     """.trimIndent()
 
     /**
+     * The part of the rules that is a contract, not advice.
+     *
+     * Restated whenever a profile replaces the workflow block, because the parser looks for
+     * this exact tool-call shape: a workflow that drops it turns every call into prose and the
+     * agent stops working — silently, which is the worst way to fail.
+     */
+    val PROTOCOL_RULES: String = """
+        <protocol>
+        T0 — CRITICAL (the runtime depends on these):
+        - [Must] express every action as a ```json tool_call block. Describing an action in
+          prose does NOT execute it.
+        - [Must NOT] emit more than $MAX_BATCH_TOOL_CALLS tool_call blocks in one response.
+        - [Must NOT] fabricate or guess: never invent addresses, names, byte patterns,
+          snippets, findings, or tool outputs. If the evidence is insufficient, run the tool
+          or ask.
+        - [Must] ensure every concrete fact traces back to a real observation in this session,
+          the user's context, or general knowledge labelled as such.
+        - [Must NOT] leak internal reasoning-channel markup into your reply.
+        - [Must] answer as soon as the question is answerable; stop calling tools when the
+          evidence is sufficient.
+        </protocol>
+    """.trimIndent()
+
+    /**
      * Common rules appended to every agent's system prompt.
      * Provides:
      *  - a `<capability_boundary>` block declaring scope of responsibility

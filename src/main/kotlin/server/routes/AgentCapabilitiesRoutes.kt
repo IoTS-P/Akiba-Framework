@@ -6,6 +6,7 @@ import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
 import org.iotsplab.akiba.data.database.AgentDatabaseClient
 import org.iotsplab.akiba.llm.agent.builder.AgentBuilderComponents
+import org.iotsplab.akiba.llm.agent.core.AgentPrompts
 import org.iotsplab.akiba.llm.agent.core.LLM_RETRY_BACKOFF_MS
 import org.iotsplab.akiba.llm.agent.profile.AgentProfile
 import org.iotsplab.akiba.llm.client.LLM_ATTEMPT_TIMEOUT_MS
@@ -109,6 +110,22 @@ internal fun capabilitiesPayload(
  * profiles, and seeing the real list is more useful than a design document.
  */
 internal fun Route.agentCapabilitiesRoutes(daemonHost: String, daemonPort: Int) {
+    // The default prompt text, so the editor can start from it instead of from a blank box the
+    // reader would have to reconstruct. The protocol block is shown but never offered for edit.
+    get("/agent/prompts") {
+        if (!call.requireAuthenticated()) return@get
+        call.respondText(
+            AkibaJson.mapper.writeValueAsString(
+                mapOf(
+                    "role" to AgentPrompts.DEFAULT_SYSTEM_PROMPT,
+                    "workflow" to AgentPrompts.DEFAULT_AGENT_RULES,
+                    "protocol" to AgentPrompts.PROTOCOL_RULES,
+                )
+            ),
+            ContentType.Application.Json,
+        )
+    }
+
     get("/agent/capabilities") {
         val instance = call.requireInstanceHeader() ?: return@get
 

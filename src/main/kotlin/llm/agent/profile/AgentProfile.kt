@@ -24,6 +24,10 @@ data class AgentProfile(
     val scriptsAllow: Set<String>? = null,
     /** Extra instructions appended to the agent's own system prompt; blank adds nothing. */
     val systemPrompt: String? = null,
+    /** Replaces the framework's role definition ("you are ..."); blank keeps the default. */
+    val role: String? = null,
+    /** Replaces the workflow rules; blank keeps the default. The protocol block stays. */
+    val workflow: String? = null,
 ) {
     fun allowsTool(name: String): Boolean = toolsAllow == null || name in toolsAllow
 
@@ -57,9 +61,13 @@ data class AgentProfile(
             if (metaJson.isNullOrBlank()) return AgentProfile(assetId = assetId, name = name, systemPrompt = prompt)
             val node = runCatching { AkibaJson.mapper.readTree(metaJson) }.getOrNull()
                 ?: return AgentProfile(assetId = assetId, name = name)
+            val roleText = node.path("role").takeIf { it.isTextual }?.asText()?.trim()?.takeIf { it.isNotEmpty() }
+            val workflowText = node.path("workflow").takeIf { it.isTextual }?.asText()?.trim()?.takeIf { it.isNotEmpty() }
             return AgentProfile(
                 assetId = assetId,
                 name = name,
+                role = roleText,
+                workflow = workflowText,
                 modelName = node.path("model").takeIf { it.isTextual }?.asText()?.takeIf { it.isNotBlank() },
                 maxIterations = node.path("maxIterations").takeIf { it.isInt }?.asInt()?.coerceIn(1, 200),
                 toolsAllow = namesIn(node.path("tools").path("allow")),
