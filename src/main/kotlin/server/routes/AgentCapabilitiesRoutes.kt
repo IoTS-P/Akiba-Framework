@@ -117,8 +117,8 @@ internal fun Route.agentCapabilitiesRoutes(daemonHost: String, daemonPort: Int) 
         call.respondText(
             AkibaJson.mapper.writeValueAsString(
                 mapOf(
-                    "role" to AgentPrompts.DEFAULT_SYSTEM_PROMPT,
-                    "workflow" to AgentPrompts.DEFAULT_AGENT_RULES,
+                    "systemPrompt" to AgentPrompts.DEFAULT_SYSTEM_PROMPT,
+                    "agentRules" to AgentPrompts.DEFAULT_AGENT_RULES,
                     "protocol" to AgentPrompts.PROTOCOL_RULES,
                 )
             ),

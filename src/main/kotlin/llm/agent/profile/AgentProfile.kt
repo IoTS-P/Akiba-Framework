@@ -61,8 +61,10 @@ data class AgentProfile(
             if (metaJson.isNullOrBlank()) return AgentProfile(assetId = assetId, name = name, systemPrompt = prompt)
             val node = runCatching { AkibaJson.mapper.readTree(metaJson) }.getOrNull()
                 ?: return AgentProfile(assetId = assetId, name = name)
-            val roleText = node.path("role").takeIf { it.isTextual }?.asText()?.trim()?.takeIf { it.isNotEmpty() }
-            val workflowText = node.path("workflow").takeIf { it.isTextual }?.asText()?.trim()?.takeIf { it.isNotEmpty() }
+            // `systemPrompt` / `agentRules` are the names the editor writes; the earlier
+            // `role` / `workflow` keys are still read so existing profiles keep working.
+            val roleText = textOf(node, "systemPrompt") ?: textOf(node, "role")
+            val workflowText = textOf(node, "agentRules") ?: textOf(node, "workflow")
             return AgentProfile(
                 assetId = assetId,
                 name = name,
@@ -76,6 +78,9 @@ data class AgentProfile(
                 systemPrompt = prompt,
             )
         }
+
+        private fun textOf(node: JsonNode, key: String): String? =
+            node.path(key).takeIf { it.isTextual }?.asText()?.trim()?.takeIf { it.isNotEmpty() }
 
         /** Null when the key is absent (no restriction), a set when it is present. */
         private fun namesIn(node: JsonNode): Set<String>? {

@@ -89,13 +89,15 @@ class AgentProfileTest {
         val profile = AgentProfile.fromMeta(
             "id",
             "Triage",
-            """{"role":"You triage firmware images.","workflow":"Check the vector table first."}""",
+            """{"systemPrompt":"You triage firmware images.","agentRules":"Check the vector table first."}""",
         )
 
         assertEquals("You triage firmware images.", profile.role)
         assertEquals("Check the vector table first.", profile.workflow)
         // Blank text means "keep the built-in", not "use an empty prompt".
-        assertEquals(null, AgentProfile.fromMeta("id", "Blank", """{"role":"   "}""")?.role)
+        assertEquals(null, AgentProfile.fromMeta("id", "Blank", """{"systemPrompt":"   "}""")?.role)
+        // Profiles written before the rename still carry `role` / `workflow`.
+        assertEquals("Old key", AgentProfile.fromMeta("id", "Old", """{"role":"Old key"}""")?.role)
     }
 
     @Test
