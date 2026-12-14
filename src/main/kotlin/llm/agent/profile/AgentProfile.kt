@@ -35,7 +35,15 @@ data class AgentProfile(
 
     fun allowsSkill(id: String): Boolean = skillsAllow == null || id in skillsAllow
 
-    fun allowsScript(name: String): Boolean = scriptsAllow == null || name in scriptsAllow
+    /**
+     * Whether `script_library` may see and run a script.
+     *
+     * Without an explicit list only the official library is open: the scripts an agent wrote in
+     * one conversation are scratch work for that conversation, and offering them to every later
+     * one made the library grow with noise. A profile that does want them lists them by name.
+     */
+    fun allowsScript(name: String, author: String? = null): Boolean =
+        scriptsAllow?.contains(name) ?: isOfficialScript(author)
 
     /** The names this profile would remove from the built-in set, for the panel to show. */
     fun hiddenTools(allNames: Collection<String>): List<String> =
@@ -43,6 +51,12 @@ data class AgentProfile(
 
     companion object {
         const val DEFAULT_NAME = "Built-in default"
+
+        /** The author the shipped library carries; anything else was written in a workspace. */
+        const val OFFICIAL_AUTHOR = "Akiba"
+
+        fun isOfficialScript(author: String?): Boolean =
+            author?.trim()?.equals(OFFICIAL_AUTHOR, ignoreCase = true) == true
 
         /** Everything the build offers, which is what a conversation without a profile gets. */
         val BUILT_IN = AgentProfile()

@@ -157,13 +157,17 @@ fun ScriptLibraryTool(
         "read" -> {
             val scriptName = args["scriptName"] as? String
                 ?: return@Tool "Error: 'scriptName' parameter is required for 'read' action"
-            if (!profile.allowsScript(scriptName)) return@Tool notEnabled(scriptName)
+            if (!profile.allowsScript(scriptName, authorOf(agentDbClient, scriptName))) {
+                return@Tool notEnabled(scriptName)
+            }
             readScript(agentDbClient, scriptName)
         }
         "run" -> {
             val scriptName = args["scriptName"] as? String
                 ?: return@Tool "Error: 'scriptName' parameter is required for 'run' action"
-            if (!profile.allowsScript(scriptName)) return@Tool notEnabled(scriptName)
+            if (!profile.allowsScript(scriptName, authorOf(agentDbClient, scriptName))) {
+                return@Tool notEnabled(scriptName)
+            }
 
             // Accept `parameters` as either an object/map (the canonical form)
             // or a JSON string (some LLMs serialize nested objects as strings).
@@ -383,6 +387,10 @@ private fun readScript(agentDbClient: AgentDatabaseClient, scriptName: String): 
     return sb.toString()
 }
 
+/** Who wrote a library script, or null when the library has no such name. */
+private fun authorOf(agentDbClient: AgentDatabaseClient, scriptName: String): String? =
+    loadDbLibraryScripts(agentDbClient).firstOrNull { it.name == scriptName }?.author
+
 private fun notEnabled(scriptName: String) =
     "Script '$scriptName' is not enabled for this conversation. " +
         "Use action=search to see which scripts a profile leaves available."
@@ -393,7 +401,8 @@ private fun searchScripts(
     profile: AgentProfile,
 ): String {
     // Also load user-saved scripts from the database
-    val allScripts = loadDbLibraryScripts(agentDbClient).filter { profile.allowsScript(it.name) }
+    val allScripts = loadDbLibraryScripts(agentDbClient)
+        .filter { profile.allowsScript(it.name, it.author) }
 
     val matches = if (keyword.isEmpty()) {
         allScripts

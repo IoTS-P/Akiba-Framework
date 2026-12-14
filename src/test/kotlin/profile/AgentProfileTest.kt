@@ -16,12 +16,15 @@ import kotlin.test.assertTrue
 class AgentProfileTest {
 
     @Test
-    fun `a profile that says nothing allows everything`() {
+    fun `a profile that says nothing allows every tool and skill, and only the official scripts`() {
         val profile = AgentProfile.fromMeta("id", "Quiet", "{}")
 
         assertTrue(profile.allowsTool("run_shell"))
         assertTrue(profile.allowsSkill("any-skill"))
-        assertTrue(profile.allowsScript("AnyScript"))
+        // Scripts are the exception: a library that fills with scratch scripts from earlier
+        // conversations is noise, so the shipped ones are what a silent profile gets.
+        assertTrue(profile.allowsScript("list_functions", "Akiba"))
+        assertFalse(profile.allowsScript("AnyScript", "LLM Agent"))
     }
 
     @Test

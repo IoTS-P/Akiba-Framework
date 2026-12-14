@@ -69,7 +69,8 @@ internal fun capabilitiesPayload(
             "name" to script.name,
             "description" to (script.description ?: ""),
             "language" to (script.language ?: "kotlin"),
-            "enabled" to profile.allowsScript(script.name),
+            "official" to AgentProfile.isOfficialScript(script.author),
+            "enabled" to profile.allowsScript(script.name, script.author),
         )
     }
 
