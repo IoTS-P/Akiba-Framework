@@ -95,6 +95,7 @@ internal fun capabilitiesPayload(
             "skillsAllow" to profile.skillsAllow?.sorted(),
             "scriptsAllow" to profile.scriptsAllow?.sorted(),
             "maxIterations" to profile.maxIterations,
+            "systemPrompt" to profile.systemPrompt,
         ),
         "tools" to tools,
         "skills" to skills,
@@ -137,7 +138,7 @@ internal fun Route.agentCapabilitiesRoutes(daemonHost: String, daemonPort: Int) 
                         profileError = "The conversation's profile $boundId no longer exists."
                         return@withDaemonSession AgentProfile.BUILT_IN
                     }
-                    AgentProfile.fromMeta(asset.assetId, asset.name, asset.meta)
+                    AgentProfile.fromMeta(asset.assetId, asset.name, asset.meta, asset.body)
                 }
             } catch (e: Exception) {
                 profileError = e.message ?: e.javaClass.simpleName

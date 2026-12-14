@@ -1403,7 +1403,11 @@ abstract class AgentModule(
     private fun resolveSystemPrompt(): String {
         val base = agentSystemPrompt
         val rules = agentRules ?: AgentPrompts.DEFAULT_AGENT_RULES
-        return if (rules.isBlank()) base else "$base\n\n$rules"
+        val composed = if (rules.isBlank()) base else "$base\n\n$rules"
+        // The profile adds to the prompt rather than replacing it: the framework's own rules
+        // are what keep tool calls well-formed, and a profile should not be able to drop them.
+        val extra = agentProfile.systemPrompt?.trim().orEmpty()
+        return if (extra.isEmpty()) composed else "$composed\n\n## Conversation profile\n\n$extra"
     }
 
     private fun resolveMaxIterations(): Int {

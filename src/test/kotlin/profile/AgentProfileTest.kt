@@ -76,6 +76,15 @@ class AgentProfileTest {
     }
 
     @Test
+    fun `the profile body carries its instructions`() {
+        val profile = AgentProfile.fromMeta("id", "With prompt", "{}", "Always start with strings.")
+
+        assertEquals("Always start with strings.", profile.systemPrompt)
+        // A blank body means the profile says nothing extra.
+        assertEquals(null, AgentProfile.fromMeta("id", "Blank", "{}", "   ")?.systemPrompt)
+    }
+
+    @Test
     fun `the registry drops what the profile forbids`() {
         val registry = ToolRegistry()
         registry.register(Tool("run_script", "runs") { "" })

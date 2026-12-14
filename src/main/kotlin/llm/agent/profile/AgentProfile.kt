@@ -22,6 +22,8 @@ data class AgentProfile(
     val toolsAllow: Set<String>? = null,
     val skillsAllow: Set<String>? = null,
     val scriptsAllow: Set<String>? = null,
+    /** Extra instructions appended to the agent's own system prompt; blank adds nothing. */
+    val systemPrompt: String? = null,
 ) {
     fun allowsTool(name: String): Boolean = toolsAllow == null || name in toolsAllow
 
@@ -45,8 +47,14 @@ data class AgentProfile(
          * Unknown keys are ignored rather than refused: an asset written by a newer build
          * should still be usable here, just with the settings this build understands.
          */
-        fun fromMeta(assetId: String?, name: String, metaJson: String?): AgentProfile {
-            if (metaJson.isNullOrBlank()) return AgentProfile(assetId = assetId, name = name)
+        fun fromMeta(
+            assetId: String?,
+            name: String,
+            metaJson: String?,
+            body: String? = null,
+        ): AgentProfile {
+            val prompt = body?.trim()?.takeIf { it.isNotEmpty() }
+            if (metaJson.isNullOrBlank()) return AgentProfile(assetId = assetId, name = name, systemPrompt = prompt)
             val node = runCatching { AkibaJson.mapper.readTree(metaJson) }.getOrNull()
                 ?: return AgentProfile(assetId = assetId, name = name)
             return AgentProfile(
@@ -57,6 +65,7 @@ data class AgentProfile(
                 toolsAllow = namesIn(node.path("tools").path("allow")),
                 skillsAllow = namesIn(node.path("skills").path("allow")),
                 scriptsAllow = namesIn(node.path("scripts").path("allow")),
+                systemPrompt = prompt,
             )
         }
 
