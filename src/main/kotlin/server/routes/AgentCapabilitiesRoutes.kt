@@ -121,14 +121,7 @@ internal fun Route.agentCapabilitiesRoutes(daemonHost: String, daemonPort: Int) 
     get("/agent/prompts") {
         if (!call.requireAuthenticated()) return@get
         call.respondText(
-            AkibaJson.mapper.writeValueAsString(
-                mapOf(
-                    "systemPrompt" to AgentPrompts.DEFAULT_SYSTEM_PROMPT,
-                    "agentRules" to AgentPrompts.DEFAULT_AGENT_RULES,
-                    "protocol" to AgentPrompts.PROTOCOL_RULES,
-                    "hookScript" to AgentPrompts.DEFAULT_HOOK_SCRIPT,
-                )
-            ),
+            AkibaJson.mapper.writeValueAsString(promptDefaultsPayload()),
             ContentType.Application.Json,
         )
     }
@@ -227,3 +220,16 @@ internal fun Route.agentCapabilitiesRoutes(daemonHost: String, daemonPort: Int) 
 
 /** The script to compile; nothing else is needed to answer whether it compiles. */
 private data class HookCheckRequest(val source: String = "")
+
+/**
+ * The built-in text the editor starts from.
+ *
+ * Kept as a function so a test can hold the shape: a missing key reads in the panel as an empty
+ * box, which looks like "the default has no prompt" rather than like a mistake.
+ */
+internal fun promptDefaultsPayload(): Map<String, Any?> = mapOf(
+    "systemPrompt" to AgentPrompts.DEFAULT_SYSTEM_PROMPT,
+    "agentRules" to AgentPrompts.DEFAULT_AGENT_RULES,
+    "protocol" to AgentPrompts.PROTOCOL_RULES,
+    "hookScript" to AgentPrompts.DEFAULT_HOOK_SCRIPT,
+)
