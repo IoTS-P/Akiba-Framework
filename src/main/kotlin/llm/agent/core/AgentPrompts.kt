@@ -58,6 +58,46 @@ object AgentPrompts {
      * this exact tool-call shape: a workflow that drops it turns every call into prose and the
      * agent stops working — silently, which is the worst way to fail.
      */
+    /**
+     * The hooks script the built-in default shows.
+     *
+     * It is a working example, not a framework behaviour: the built-in profile stores no script,
+     * so this text runs only after someone copies it into their own profile.
+     */
+    val DEFAULT_HOOK_SCRIPT: String = """
+        /**
+         * Lifecycle hooks for this profile.
+         *
+         * Every point is optional: a method that is not here does nothing at all. A method takes
+         * the context map and returns a map holding any of userMessages, systemPromptAppend,
+         * rejectAnswer, skipCurrentAction, blockCurrentAction, forceCompaction, loopBreakReason.
+         * Each call gets two seconds, and a hook that throws is logged while the turn carries on:
+         * a hook is advice, never a precondition.
+         */
+        class Hooks {
+            /**
+             * Silence from a tool is ambiguous: it may mean "nothing there" or "wrong question".
+             * Saying so invites a second look instead of a confident guess.
+             */
+            fun afterToolExecution(ctx: Map<String, Any?>): Map<String, Any?> {
+                val result = (ctx["result"] as? String).orEmpty().trim()
+                if (result.isNotEmpty()) return emptyMap()
+                val tool = ctx["toolName"] ?: "the tool"
+                return mapOf(
+                    "userMessages" to listOf(
+                        "${'$'}tool returned nothing. Decide what that means before building on it.",
+                    ),
+                )
+            }
+
+            // Other places to stand:
+            //   beforeChat(ctx)           userMessages, systemPromptAppend
+            //   beforeToolExecution(ctx)  skipCurrentAction, blockCurrentAction
+            //   afterNoAction(ctx)        userMessages
+            //   validateAnswer(ctx)       rejectAnswer
+        }
+    """.trimIndent()
+
     val PROTOCOL_RULES: String = """
         <protocol>
         T0 — CRITICAL (the runtime depends on these):

@@ -2,13 +2,18 @@ package org.iotsplab.akiba.server.routes
 
 import io.ktor.http.ContentType
 import io.ktor.server.response.respondText
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import io.ktor.server.routing.Route
+import io.ktor.server.request.receive
 import io.ktor.server.routing.get
+import io.ktor.server.routing.post
 import org.iotsplab.akiba.data.database.AgentDatabaseClient
 import org.iotsplab.akiba.llm.agent.builder.AgentBuilderComponents
 import org.iotsplab.akiba.llm.agent.core.AgentPrompts
 import org.iotsplab.akiba.llm.agent.core.LLM_RETRY_BACKOFF_MS
 import org.iotsplab.akiba.llm.agent.profile.AgentProfile
+import org.iotsplab.akiba.llm.agent.profile.HookScriptCheck
 import org.iotsplab.akiba.llm.client.LLM_ATTEMPT_TIMEOUT_MS
 import org.iotsplab.akiba.llm.skill.SkillManager
 import org.iotsplab.akiba.utils.AkibaJson
@@ -120,6 +125,30 @@ internal fun Route.agentCapabilitiesRoutes(daemonHost: String, daemonPort: Int) 
                     "systemPrompt" to AgentPrompts.DEFAULT_SYSTEM_PROMPT,
                     "agentRules" to AgentPrompts.DEFAULT_AGENT_RULES,
                     "protocol" to AgentPrompts.PROTOCOL_RULES,
+                    "hookScript" to AgentPrompts.DEFAULT_HOOK_SCRIPT,
+                )
+            ),
+            ContentType.Application.Json,
+        )
+    }
+
+    /**
+     * Compiles a hooks script and reports what the compiler said.
+     *
+     * Running this before saving turns "the hooks silently did nothing" into a sentence with a
+     * line number, while the reader still has the code in front of them.
+     */
+    post("/agent/hooks/check") {
+        if (!call.requireAuthenticated()) return@post
+        val body = call.receive<HookCheckRequest>()
+        val problems = withContext(Dispatchers.IO) { HookScriptCheck.check(body.source) }
+        call.respondText(
+            AkibaJson.mapper.writeValueAsString(
+                mapOf(
+                    "ok" to problems.isEmpty(),
+                    "problems" to problems.map {
+                        mapOf("line" to it.line, "message" to it.message)
+                    },
                 )
             ),
             ContentType.Application.Json,
@@ -171,3 +200,6 @@ internal fun Route.agentCapabilitiesRoutes(daemonHost: String, daemonPort: Int) 
         call.respondText(payload, ContentType.Application.Json)
     }
 }
+
+/** The script to compile; nothing else is needed to answer whether it compiles. */
+private data class HookCheckRequest(val source: String = "")
