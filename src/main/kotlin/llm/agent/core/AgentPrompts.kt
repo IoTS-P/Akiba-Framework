@@ -87,7 +87,7 @@ object AgentPrompts {
      *  - the runtime/tool-usage rules and analysis-quality rules that the
      *    agent must always follow.
      */
-    val DEFAULT_AGENT_RULES: String = """
+    val DEFAULT_AGENT_RULES: String = PROTOCOL_RULES + "\n\n" + """
         <capability_boundary>
         T0 — CRITICAL (violating any of these invalidates your answer):
         - [Must NOT] fabricate or guess. Never invent addresses, function names,

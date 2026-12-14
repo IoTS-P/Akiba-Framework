@@ -1416,7 +1416,11 @@ abstract class AgentModule(
 
         return buildString {
             append(role)
-            if (profileWorkflow != null) append("\n\n").append(AgentPrompts.PROTOCOL_RULES)
+            // The protocol block now lives inside the default rules, so it is only restated
+            // when a profile's own text has dropped it.
+            if (profileWorkflow != null && !profileWorkflow.contains("<protocol>")) {
+                append("\n\n").append(AgentPrompts.PROTOCOL_RULES)
+            }
             if (workflow.isNotBlank()) append("\n\n").append(workflow)
             if (extra.isNotEmpty()) append("\n\n## Conversation profile\n\n").append(extra)
         }
