@@ -1,5 +1,7 @@
 package org.iotsplab.akiba.llm.agent.core
 
+import org.iotsplab.akiba.llm.agent.module.DEFAULT_MAX_ITERATIONS
+
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
@@ -106,7 +108,7 @@ class AkibaAgent(
      * reads it through the freshly-built [StrategyContext] on every
      * `run()` so updates are picked up without restarting the agent.
      */
-    @Volatile var maxIterations: Int = 10,
+    @Volatile var maxIterations: Int = DEFAULT_MAX_ITERATIONS,
 
     /**
      * Session ID for database persistence (optional).  May be left

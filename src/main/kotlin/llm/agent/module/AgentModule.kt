@@ -57,6 +57,14 @@ import org.iotsplab.akiba.llm.agent.strategy.ReActStrategy
 
 private val moduleLog: org.apache.logging.log4j.Logger = LogManager.getLogger(AgentModule::class.java)
 
+/**
+ * How many loop passes a turn gets when nothing asks for a different number.
+ *
+ * Ten was enough for short questions and too few for real analysis: the agent would stop in the
+ * middle of reading a binary, just when the work was becoming useful.
+ */
+const val DEFAULT_MAX_ITERATIONS = 50
+
 // ============================================================
 //  AgentModule — one-click deployable agent module
 // ============================================================
@@ -271,7 +279,7 @@ abstract class AgentModule(
      * Maximum ReAct iterations for the agent.
      * Can be overridden or set via [WithAgentMaxIterations] annotation.
      */
-    protected open fun maxAgentIterations(): Int = 10
+    protected open fun maxAgentIterations(): Int = DEFAULT_MAX_ITERATIONS
 
     /**
      * The execution strategy for this agent.
@@ -1464,10 +1472,10 @@ abstract class AgentModule(
         // reader can raise or lower it without a rebuild.
         agentProfile.maxIterations?.let { return it }
         val override = maxAgentIterations()
-        if (override != 10) return override  // non-default override
+        if (override != DEFAULT_MAX_ITERATIONS) return override  // non-default override
 
         val annotation = this::class.annotations.filterIsInstance<WithAgentMaxIterations>().firstOrNull()
-        return annotation?.iterations ?: 10
+        return annotation?.iterations ?: DEFAULT_MAX_ITERATIONS
     }
 
     private fun resolveModelName(): String {
