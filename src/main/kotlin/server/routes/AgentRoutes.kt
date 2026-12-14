@@ -20,6 +20,7 @@ fun Route.agentRoutes(daemonHost: String, daemonPort: Int) {
     agentChatRoutes(daemonHost, daemonPort)
     agentCapabilitiesRoutes(daemonHost, daemonPort)
     agentProfileRoutes(daemonHost, daemonPort)
+    agentPresetRoutes(daemonHost, daemonPort)
 
     // A resident worker asks for its next turn here and reports the outcome after.
     workerTurnRoutes()
