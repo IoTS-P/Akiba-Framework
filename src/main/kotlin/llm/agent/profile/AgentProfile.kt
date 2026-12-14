@@ -28,6 +28,8 @@ data class AgentProfile(
     val role: String? = null,
     /** Replaces the workflow rules; blank keeps the default. The protocol block stays. */
     val workflow: String? = null,
+    /** Kotlin source of a harness script; blank means the framework's own harness. */
+    val hooksScript: String? = null,
 ) {
     fun allowsTool(name: String): Boolean = toolsAllow == null || name in toolsAllow
 
@@ -76,6 +78,7 @@ data class AgentProfile(
                 skillsAllow = namesIn(node.path("skills").path("allow")),
                 scriptsAllow = namesIn(node.path("scripts").path("allow")),
                 systemPrompt = prompt,
+                hooksScript = textOf(node, "hooksScript"),
             )
         }
 

@@ -42,6 +42,7 @@ import org.iotsplab.akiba.llm.memory.persistentChatMemory
 import org.iotsplab.akiba.llm.skill.SkillManager
 import org.iotsplab.akiba.llm.skill.SkillManager.SkillInfo
 import org.iotsplab.akiba.llm.agent.profile.AgentProfile
+import org.iotsplab.akiba.llm.agent.profile.ProfileHarness
 import org.iotsplab.akiba.llm.tool.core.BuiltInTools
 import org.iotsplab.akiba.llm.tool.core.Tool
 import org.iotsplab.akiba.llm.tool.core.ToolRegistry
@@ -288,6 +289,37 @@ abstract class AgentModule(
      * The default harness is a no-op.
      */
     protected open fun agentHarness(): AgentHarness = DefaultAgentHarness
+
+    /**
+     * A harness the conversation's profile supplies, which takes precedence over
+     * [agentHarness] when present. Set once per turn, before the agent is built.
+     */
+    @Volatile
+    var profileHarness: AgentHarness? = null
+
+    /** The script [profileHarness] was compiled from, so it is not recompiled every turn. */
+    private var harnessScript: String? = null
+
+    /**
+     * Puts the profile's hooks script in place, if it has one.
+     *
+     * Compiling Kotlin takes about a second, so the result is kept for as long as the source
+     * is unchanged. A script that fails to compile leaves the framework's harness in charge
+     * and says so in the log: a broken hook must not stop a turn.
+     */
+    fun applyProfileHarness(profile: AgentProfile) {
+        val source = profile.hooksScript
+        if (source == null) {
+            profileHarness = null
+            harnessScript = null
+            return
+        }
+        if (source == harnessScript && profileHarness != null) return
+        val built = ProfileHarness(source)
+        profileHarness = built
+        harnessScript = source
+        logger.info("AgentModule: hooks script in use for profile '{}'", profile.name)
+    }
 
     /**
      * Pre-built [AgentTemplate]s that this module contributes to the
@@ -876,7 +908,7 @@ abstract class AgentModule(
         enrichSystemPrompt(true)
         auditToolCalls(true)
         agentDbClient(this@AgentModule.agentDbClient)
-        harness(agentHarness())
+        harness(profileHarness ?: agentHarness())
         lifecycle(lifecycle())
         mailboxService(agentMailboxService())
         logger(this@AgentModule.logger)
