@@ -11,6 +11,7 @@ import io.ktor.server.routing.post
 import org.iotsplab.akiba.data.database.AgentDatabaseClient
 import org.iotsplab.akiba.llm.agent.builder.AgentBuilderComponents
 import org.iotsplab.akiba.llm.agent.core.AgentPrompts
+import org.iotsplab.akiba.llm.agent.core.Iterations
 import org.iotsplab.akiba.llm.agent.core.LLM_RETRY_BACKOFF_MS
 import org.iotsplab.akiba.llm.agent.profile.AgentProfile
 import org.iotsplab.akiba.llm.agent.profile.HookScriptCheck
@@ -127,6 +128,29 @@ internal fun Route.agentCapabilitiesRoutes(daemonHost: String, daemonPort: Int) 
                     "protocol" to AgentPrompts.PROTOCOL_RULES,
                     "hookScript" to AgentPrompts.DEFAULT_HOOK_SCRIPT,
                 )
+            ),
+            ContentType.Application.Json,
+        )
+    }
+
+    /**
+     * The iterations this build can run, each with the points its hooks may answer.
+     *
+     * The editor reads its point list from here rather than from a copy pasted into the panel,
+     * so a new iteration documents itself where the script is written.
+     */
+    get("/agent/iterations") {
+        if (!call.requireAuthenticated()) return@get
+        call.respondText(
+            AkibaJson.mapper.writeValueAsString(
+                Iterations.all.map { spec ->
+                    mapOf(
+                        "id" to spec.id,
+                        "label" to spec.label,
+                        "summary" to spec.summary,
+                        "hooks" to spec.hooks.map { mapOf("name" to it.name, "context" to it.context) },
+                    )
+                }
             ),
             ContentType.Application.Json,
         )

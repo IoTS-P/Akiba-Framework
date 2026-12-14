@@ -244,11 +244,6 @@ class StrategyContext(
         return base
     }
 
-
-
-
-
-
     /**
      * Execute a tool call and return the result string.
      *
