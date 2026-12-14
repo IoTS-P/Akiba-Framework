@@ -1407,6 +1407,9 @@ abstract class AgentModule(
     }
 
     private fun resolveMaxIterations(): Int {
+        // A profile that names a budget wins over the module's own: it is the only place a
+        // reader can raise or lower it without a rebuild.
+        agentProfile.maxIterations?.let { return it }
         val override = maxAgentIterations()
         if (override != 10) return override  // non-default override
 

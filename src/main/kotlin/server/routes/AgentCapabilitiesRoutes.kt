@@ -94,6 +94,7 @@ internal fun capabilitiesPayload(
             "toolsAllow" to profile.toolsAllow?.sorted(),
             "skillsAllow" to profile.skillsAllow?.sorted(),
             "scriptsAllow" to profile.scriptsAllow?.sorted(),
+            "maxIterations" to profile.maxIterations,
         ),
         "tools" to tools,
         "skills" to skills,
