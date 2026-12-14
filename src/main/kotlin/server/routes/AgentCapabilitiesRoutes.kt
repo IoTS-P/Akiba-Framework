@@ -1,13 +1,17 @@
 package org.iotsplab.akiba.server.routes
 
+import io.ktor.http.HttpHeaders
 import io.ktor.http.ContentType
+import io.ktor.server.response.header
 import io.ktor.server.response.respondText
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import io.ktor.server.routing.Route
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.request.receive
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
+import org.apache.logging.log4j.LogManager
 import org.iotsplab.akiba.data.database.AgentDatabaseClient
 import org.iotsplab.akiba.llm.agent.builder.AgentBuilderComponents
 import org.iotsplab.akiba.llm.agent.core.AgentPrompts
@@ -120,6 +124,14 @@ internal fun Route.agentCapabilitiesRoutes(daemonHost: String, daemonPort: Int) 
     // reader would have to reconstruct. The protocol block is shown but never offered for edit.
     get("/agent/prompts") {
         if (!call.requireAuthenticated()) return@get
+        call.noStore()
+        // Said out loud so "the panel shows an empty box" can be answered from the log instead
+        // of from guesswork: either this line is here and the payload went out, or it is not.
+        LogManager.getLogger("AgentPrompts").info(
+            "serving prompt defaults: hookScript {} chars, rules {} chars",
+            AgentPrompts.DEFAULT_HOOK_SCRIPT.length,
+            AgentPrompts.DEFAULT_AGENT_RULES.length,
+        )
         call.respondText(
             AkibaJson.mapper.writeValueAsString(promptDefaultsPayload()),
             ContentType.Application.Json,
@@ -134,6 +146,7 @@ internal fun Route.agentCapabilitiesRoutes(daemonHost: String, daemonPort: Int) 
      */
     get("/agent/iterations") {
         if (!call.requireAuthenticated()) return@get
+        call.noStore()
         call.respondText(
             AkibaJson.mapper.writeValueAsString(
                 Iterations.all.map { spec ->
@@ -174,6 +187,7 @@ internal fun Route.agentCapabilitiesRoutes(daemonHost: String, daemonPort: Int) 
 
     get("/agent/capabilities") {
         val instance = call.requireInstanceHeader() ?: return@get
+        call.noStore()
 
         val sessionId = call.parameters["sessionId"]?.takeIf { it.isNotBlank() }
 
@@ -233,3 +247,15 @@ internal fun promptDefaultsPayload(): Map<String, Any?> = mapOf(
     "protocol" to AgentPrompts.PROTOCOL_RULES,
     "hookScript" to AgentPrompts.DEFAULT_HOOK_SCRIPT,
 )
+
+/**
+ * API answers that describe the current build must not be cached.
+ *
+ * A browser is free to keep a GET response that carries no cache directive and reuse it, which
+ * it did for the prompt defaults: the panel asked, got the previous build's JSON from cache, and
+ * showed an empty box where a new field should have been.
+ */
+private fun ApplicationCall.noStore(): ApplicationCall {
+    response.header(HttpHeaders.CacheControl, "no-store")
+    return this
+}
