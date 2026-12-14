@@ -66,6 +66,11 @@ private class RecordingRuntime : PlanRuntime {
         return BinaryHandle(calls.size.toLong(), path)
     }
 
+    override fun createPrograms(binaries: List<BinaryHandle>, target: ImportTarget): Int {
+        calls += "createPrograms:${target.project.name}:${binaries.size}"
+        return binaries.size
+    }
+
     override fun findPrograms(filter: String): List<ProgramHandle> {
         calls += "find:$filter"
         return listOf(ProgramHandle("p-1", "one.elf"))

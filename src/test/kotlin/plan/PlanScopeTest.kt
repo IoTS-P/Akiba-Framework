@@ -93,6 +93,11 @@ private class FakeRuntime(
         return BinaryHandle(id = binaries.size + 1L, path = path)
     }
 
+    override fun createPrograms(binaries: List<BinaryHandle>, target: ImportTarget): Int {
+        calls += "createPrograms:${target.project.name}:${target.folder}:${binaries.size}"
+        return binaries.size
+    }
+
     override fun findPrograms(filter: String): List<ProgramHandle> {
         calls += "find:$filter"
         if (filter.contains("boom")) error("bad sql")
@@ -176,6 +181,25 @@ class PlanScopeTest {
 
         assertEquals("fx20_batch", scope.createOrOpenProject("fx20_batch").expect().name)
         assertEquals(listOf("open:fx20_batch"), runtime.calls)
+    }
+
+    @Test
+    fun `creating programs from binaries is one step over the whole batch`() {
+        val runtime = FakeRuntime()
+        val scope = PlanScope(runtime)
+        val project = scope.createProject("blackbox").expect()
+        val binaries = scope.binaries("").expect()
+
+        val created = scope.createPrograms(binaries, project).expect()
+
+        assertEquals(2, created)
+        assertTrue(runtime.calls.contains("createPrograms:blackbox:null:2"))
+    }
+
+    @Test
+    fun `creating programs from no binaries is a failure, not an empty success`() {
+        val result = PlanScope(FakeRuntime()).createPrograms(emptyList(), ProjectRef("p"))
+        assertIs<ProgramMissingException>(assertIs<Outcome.Failed>(result).error)
     }
 
     @Test

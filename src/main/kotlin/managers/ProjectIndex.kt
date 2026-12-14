@@ -207,6 +207,38 @@ object ProjectIndex {
         }
     }
 
+    /**
+     * Records many program→binary links in one connection.
+     *
+     * A bulk import of twenty thousand files would otherwise open twenty thousand
+     * connections for the same single-column update.
+     */
+    internal fun setBinaryIds(
+        projectName: String,
+        projectDirectory: Path,
+        links: List<Pair<String, Long>>,
+    ) {
+        if (!ServerDatabase.isInitialized || links.isEmpty()) return
+        val dir = projectKey(projectName, projectDirectory)
+        runCatching {
+            ServerDatabase.newConnection().use { conn ->
+                conn.autoCommit = false
+                conn.prepareStatement(
+                    "UPDATE project_entries SET binary_id = ? WHERE project_dir = ? AND path = ?"
+                ).use { stmt ->
+                    links.forEach { (path, binaryId) ->
+                        stmt.setLong(1, binaryId)
+                        stmt.setString(2, dir)
+                        stmt.setString(3, path)
+                        stmt.addBatch()
+                    }
+                    stmt.executeBatch()
+                }
+                conn.commit()
+            }
+        }.onFailure { logger.warn("Could not record binary ids for '{}': {}", projectName, it.message) }
+    }
+
     /** Record the binary a program was imported from; import, copy and move only. */
     internal fun setBinaryId(projectName: String, projectDirectory: Path, path: String, binaryId: Long): Boolean {
         if (!ServerDatabase.isInitialized) {

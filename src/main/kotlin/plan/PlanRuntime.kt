@@ -25,6 +25,17 @@ interface ProgramRuntime {
     fun copyPrograms(programs: List<ProgramHandle>, target: ImportTarget): Int
 
     /**
+     * Turns stored binaries into programs in [target], one program per binary.
+     *
+     * This is the slow half of an import: reading every file into Ghidra. The binary's
+     * recorded language and format are used when it has them; a file with nothing on
+     * record is read as raw data at address 0 so that it is still a program.
+     *
+     * @return the number of programs created
+     */
+    fun createPrograms(binaries: List<BinaryHandle>, target: ImportTarget): Int
+
+    /**
      * Programs matching [filter], a bare SQL condition over the program index.
      *
      * Exposed as SQL on purpose: the index is a table the operator already knows, and a

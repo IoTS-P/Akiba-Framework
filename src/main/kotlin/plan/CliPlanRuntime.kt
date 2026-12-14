@@ -118,7 +118,9 @@ class CliPlanRuntime(
                             val projectDir = rs.getString("project_dir")
                             add(
                                 ProgramHandle(
-                                    id = rs.getString("program_id") ?: "",
+                                    // A program the index never opened has no identity yet; its
+                                    // path is unique and is what runAll keys the result by.
+                                    id = rs.getString("program_id") ?: rs.getString("path"),
                                     name = rs.getString("name"),
                                     sizeBytes = rs.getLong("size"),
                                     path = rs.getString("path"),
@@ -159,6 +161,50 @@ class CliPlanRuntime(
         }
     }
 
+    override fun createPrograms(binaries: List<BinaryHandle>, target: ImportTarget): Int {
+        WorkspaceManager.initializeGhidra()
+        WorkspaceManager.ensureBinDirectories()
+        val store = WorkspaceManager.binaryPath
+        val items = mutableListOf<ProjectPrograms.PendingImport>()
+        var missing = 0
+        binaries.forEach { binary ->
+            val source = store.resolve("${binary.id}.bin")
+            if (!Files.isRegularFile(source)) {
+                missing++
+                return@forEach
+            }
+            // "n/a" is what the corpus has for a file nobody identified yet: no language,
+            // no format. Raw data at address 0 is the one reading that always works.
+            val language = binary.arch?.takeIf { it.isNotBlank() && it != "n/a" } ?: "DATA:LE:64:default"
+            val format = binary.format?.takeIf { it.isNotBlank() && it != "n/a" } ?: "Raw Binary"
+            items += ProjectPrograms.PendingImport(
+                source = source,
+                name = "${binary.id}-${binary.path.substringAfterLast('/').ifBlank { "${binary.id}.bin" }}",
+                binaryId = binary.id,
+                languageId = language,
+                format = format,
+            )
+        }
+        if (missing > 0) {
+            throw PlanException("$missing of ${binaries.size} binaries have no stored file in $store")
+        }
+        val created = ProjectPrograms.importMany(
+            projectName = target.project.name,
+            projectDirectory = projectsRoot,
+            folder = target.folder ?: "",
+            items = items,
+            onProgress = { done, total ->
+                if (done % 200 == 0 || done == total) {
+                    println("createPrograms: $done/$total")
+                }
+            },
+            onFailure = { item, reason ->
+                println("createPrograms: ${item.name} failed: $reason")
+            },
+        )
+        return created
+    }
+
     override fun importBinary(path: String): BinaryHandle {
         // The store has to exist before a row can name a file inside it.
         WorkspaceManager.ensureBinDirectories()
@@ -192,20 +238,31 @@ class CliPlanRuntime(
     ): Map<String, ModuleRun> {
         WorkspaceManager.initializeGhidra()
         val runs = LinkedHashMap<String, ModuleRun>()
-        programs.forEach { handle -> runs[handle.id] = runOn(handle, specFor(handle)) }
+        // One open per project, not one per program: opening and releasing a project with
+        // thousands of programs in it is the expensive part of running a module over them.
+        programs.groupBy { handle ->
+            handle.project
+                ?: throw PlanException("Program '${handle.name}' does not say which project it lives in")
+        }.forEach { (projectName, handles) ->
+            val project = WorkspaceManager.openOrCreateInteractiveProject(projectName, false, projectsRoot)
+            try {
+                handles.forEach { handle -> runs[handle.id] = runOn(project, handle, specFor(handle)) }
+            } finally {
+                WorkspaceManager.releaseActiveProject()
+            }
+        }
         return runs
     }
 
-    private fun runOn(handle: ProgramHandle, spec: ModuleSpec): ModuleRun {
-        val projectName = handle.project
-            ?: throw PlanException("Program '${handle.name}' does not say which project it lives in")
-        val project = WorkspaceManager.openOrCreateInteractiveProject(projectName, false, projectsRoot)
+    private fun runOn(project: ghidra.base.project.GhidraProject, handle: ProgramHandle, spec: ModuleSpec): ModuleRun {
+        val path = handle.path ?: handle.name
+        val folder = path.substringBeforeLast('/', "")
+        val program = project.openProgram(
+            if (folder.isEmpty()) "/" else "/$folder",
+            path.substringAfterLast('/'),
+            !spec.writable,
+        ) ?: throw PlanException("Program '${handle.name}' could not be opened in '${handle.project}'")
         try {
-            val path = handle.path ?: handle.name
-            val folder = path.substringBeforeLast('/', "")
-            val program = project.openProgram(if (folder.isEmpty()) "/" else "/$folder",
-                path.substringAfterLast('/'), !spec.writable)
-                ?: throw PlanException("Program '${handle.name}' could not be opened in '$projectName'")
             val module = instantiate(spec, program)
             val started = System.currentTimeMillis()
             // Modules read their target's facts from this context. A program the index
@@ -232,7 +289,7 @@ class CliPlanRuntime(
             if (spec.writable && run.isSuccess) project.save(program)
             return run
         } finally {
-            WorkspaceManager.releaseActiveProject()
+            runCatching { project.close(program) }
         }
     }
 

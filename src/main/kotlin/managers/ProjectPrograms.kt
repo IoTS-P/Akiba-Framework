@@ -94,7 +94,6 @@ object ProjectPrograms {
         requireExists(projectDirectory, projectName)
 
         var project: GhidraProject? = null
-        var programId: String? = null
         val outcome = try {
             project = open(projectName, projectDirectory)
             val target = ensureFolder(project.projectData.rootFolder, folder)
@@ -114,68 +113,9 @@ object ProjectPrograms {
             require(target.getFile(name) == null && target.getFolder(name) == null) {
                 "'$name' already exists in ${target.pathname}"
             }
-
-            // The binary's row is the record of how this file should be read, so it decides
-            // here when it has an opinion. A stale or wrong setting must not make the file
-            // unimportable, hence the fallback to detection just below.
-            val loader = format?.let { ProgramManager.loaderFor(it) }
-            val configured = !languageId.isNullOrBlank() || !compilerSpecId.isNullOrBlank() || loader != null
-            var reason: String? = null
-            var program = ProgramManager.loadProgram(
-                source, project, languageId = languageId, compilerSpecId = compilerSpecId, loader = loader,
-                baseAddress = baseAddress, onFailure = { reason = it },
-            )
-            if (program == null && configured) {
-                logger.warn(
-                    "Import of '{}' as {}/{}/{} failed ({}); retrying with detection",
-                    source.fileName, languageId, compilerSpecId, format, reason,
-                )
-                program = ProgramManager.loadProgram(source, project, onFailure = { reason = it })
-            }
-            program ?: throw ImportFailedException(
-                "Ghidra could not import '${source.fileName}': ${reason ?: "no loader matched"}" +
-                    if (configured) ". The recorded settings did not help, and detection did not either." else
-                        ". Nothing in the file says what it is; it can still be read as raw data.",
-                reason ?: "no loader matched",
-            )
-            var arch: String? = null
-            var format: String? = null
-            var compiler: String? = null
-            try {
-                // The loader leaves the program unsaved; naming it first keeps
-                // the program and its domain file in step.
-                val txId = program.startTransaction("import")
-                try {
-                    program.name = name
-                    // Identity is issued once, at import, and then travels with
-                    // the artifact through every rename and move.
-                    programId = ProgramIdentity.ensure(program)
-                    // The binary this came from is inherited by copies: they are other
-                    // views of the same file, not different files.
-                    if (binaryId != null && binaryId > 0) ProgramIdentity.setBinaryId(program, binaryId)
-                    // Read back what the loader chose: a firmware image often carries no
-                    // toolchain string, and this is the only place the answer is known.
-                    arch = runCatching { program.languageID.toString() }.getOrNull()
-                    format = runCatching { program.executableFormat }.getOrNull()
-                    compiler = runCatching { program.compilerSpec.compilerSpecID.idAsString }.getOrNull()
-                } finally {
-                    program.endTransaction(txId, true)
-                }
-                project.saveAs(program, target.pathname, name, false)
-            } finally {
-                runCatching { project.close(program) }
-            }
-            logger.info(
-                "Imported binary '{}' into project '{}' as '{}'",
-                source.fileName, projectName, name
-            )
-            ImportOutcome(
-                program = name,
-                folder = target.pathname,
-                programId = programId,
-                arch = arch,
-                executableFormat = format,
-                compilerSpec = compiler,
+            importInto(
+                project, projectName, target,
+                PendingImport(source, name, binaryId, languageId, compilerSpecId, format, baseAddress),
             )
         } finally {
             release(project)
@@ -188,6 +128,151 @@ object ProjectPrograms {
             ProjectIndex.setBinaryId(projectName, projectDirectory, path, binaryId)
         }
         return outcome
+    }
+
+    /**
+     * One binary waiting to become a program; the caller fills it from its own records.
+     */
+    data class PendingImport(
+        val source: Path,
+        val name: String,
+        val binaryId: Long? = null,
+        val languageId: String? = null,
+        val compilerSpecId: String? = null,
+        val format: String? = null,
+        val baseAddress: String? = null,
+    )
+
+    /**
+     * Imports many binaries with the project opened once.
+     *
+     * [importProgram] opens, imports, closes and rebuilds the index per file, which is right
+     * for one file from a request and far too slow for a corpus: twenty thousand files meant
+     * twenty thousand index rebuilds. Here the handle stays open for the batch and the index
+     * is rebuilt once at the end. A file that cannot be read is reported through [onFailure]
+     * and the batch continues — one unreadable dump must not lose the other nineteen thousand.
+     *
+     * @return how many programs are in the folder afterwards (imported now or already there)
+     */
+    fun importMany(
+        projectName: String,
+        projectDirectory: Path,
+        folder: String,
+        items: List<PendingImport>,
+        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
+        onFailure: (PendingImport, String) -> Unit = { _, _ -> },
+    ): Int {
+        requireExists(projectDirectory, projectName)
+        var project: GhidraProject? = null
+        var present = 0
+        val linked = mutableListOf<Pair<String, Long>>()
+        try {
+            project = open(projectName, projectDirectory)
+            val target = ensureFolder(project.projectData.rootFolder, folder)
+            val total = items.size
+            items.forEachIndexed { index, item ->
+                try {
+                    val path = "${target.pathname.trimEnd('/')}/${item.name}".trimStart('/')
+                    if (item.binaryId != null && target.getFile(item.name) != null) {
+                        // Already imported by an earlier run; count it, do not rebuild it.
+                        present++
+                        linked += path to item.binaryId
+                    } else {
+                        require(target.getFile(item.name) == null && target.getFolder(item.name) == null) {
+                            "'${item.name}' already exists in ${target.pathname}"
+                        }
+                        val outcome = importInto(project, projectName, target, item)
+                        present++
+                        if (item.binaryId != null) linked += path to item.binaryId
+                        if (outcome.arch == null) {
+                            onFailure(item, "the loader produced no program")
+                        }
+                    }
+                } catch (e: Throwable) {
+                    onFailure(item, e.message ?: e.toString())
+                }
+                if ((index + 1) % 50 == 0 || index == total - 1) onProgress(index + 1, total)
+            }
+        } finally {
+            release(project)
+        }
+        ProjectIndex.refresh(projectName, projectDirectory)
+        if (linked.isNotEmpty()) ProjectIndex.setBinaryIds(projectName, projectDirectory, linked)
+        return present
+    }
+
+    /** The body of one import; shared by [importProgram] and [importMany]. */
+    private fun importInto(
+        project: GhidraProject,
+        projectName: String,
+        target: DomainFolder,
+        item: PendingImport,
+    ): ImportOutcome {
+        require(Files.isRegularFile(item.source)) { "Binary file '${item.source.fileName}' is missing" }
+        val name = item.name
+        // The binary's row is the record of how this file should be read, so it decides
+        // here when it has an opinion. A stale or wrong setting must not make the file
+        // unimportable, hence the fallback to detection just below.
+        val loader = item.format?.let { ProgramManager.loaderFor(it) }
+        val configured = !item.languageId.isNullOrBlank() || !item.compilerSpecId.isNullOrBlank() || loader != null
+        var reason: String? = null
+        var program = ProgramManager.loadProgram(
+            item.source, project, languageId = item.languageId, compilerSpecId = item.compilerSpecId,
+            loader = loader, baseAddress = item.baseAddress, onFailure = { reason = it },
+        )
+        if (program == null && configured) {
+            logger.warn(
+                "Import of '{}' as {}/{}/{} failed ({}); retrying with detection",
+                item.source.fileName, item.languageId, item.compilerSpecId, item.format, reason,
+            )
+            program = ProgramManager.loadProgram(item.source, project, onFailure = { reason = it })
+        }
+        program ?: throw ImportFailedException(
+            "Ghidra could not import '${item.source.fileName}': ${reason ?: "no loader matched"}" +
+                if (configured) ". The recorded settings did not help, and detection did not either." else
+                    ". Nothing in the file says what it is; it can still be read as raw data.",
+            reason ?: "no loader matched",
+        )
+        var arch: String? = null
+        var format: String? = null
+        var compiler: String? = null
+        val programId: String?
+        try {
+            // The loader leaves the program unsaved; naming it first keeps
+            // the program and its domain file in step.
+            val txId = program.startTransaction("import")
+            try {
+                program.name = name
+                // Identity is issued once, at import, and then travels with
+                // the artifact through every rename and move.
+                programId = ProgramIdentity.ensure(program)
+                // The binary this came from is inherited by copies: they are other
+                // views of the same file, not different files.
+                if (item.binaryId != null && item.binaryId > 0) ProgramIdentity.setBinaryId(program, item.binaryId)
+                // Read back what the loader chose: a firmware image often carries no
+                // toolchain string, and this is the only place the answer is known.
+                arch = runCatching { program.languageID.toString() }.getOrNull()
+                format = runCatching { program.executableFormat }.getOrNull()
+                compiler = runCatching { program.compilerSpec.compilerSpecID.idAsString }.getOrNull()
+            } finally {
+                program.endTransaction(txId, true)
+            }
+            project.saveAs(program, target.pathname, name, false)
+        } finally {
+            runCatching { project.close(program) }
+        }
+        logger.info(
+            "Imported binary '{}' into project '{}' as '{}'",
+            item.source.fileName, projectName, name
+        )
+        return ImportOutcome(
+            program = name,
+            folder = target.pathname,
+            programId = programId,
+            arch = arch,
+            executableFormat = format,
+            compilerSpec = compiler,
+        )
     }
 
     /** What a program says about itself: its identities and the language it is in. */
