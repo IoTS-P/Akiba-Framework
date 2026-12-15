@@ -2,6 +2,7 @@ package org.iotsplab.akiba.plan
 
 import kotlinx.coroutines.runBlocking
 import kotlin.script.experimental.api.CompiledScript
+import kotlin.script.experimental.api.ResultValue
 import kotlin.script.experimental.api.ResultWithDiagnostics
 import kotlin.script.experimental.api.ScriptCompilationConfiguration
 import kotlin.script.experimental.api.ScriptDiagnostic
@@ -50,6 +51,17 @@ class PlanCompiler {
                 "Plan script '${script.name}' stopped: " + evaluated.reports
                     .filter { it.severity >= ScriptDiagnostic.Severity.ERROR }
                     .joinToString("; ") { it.message },
+            )
+        }
+        // A runtime exception in the script (e.g. an Outcome's expect()) comes back as a
+        // successful evaluation whose return value is ResultValue.Error. Ignoring it made a
+        // failed plan print "Plan finished" and exit 0.
+        val returnValue = (evaluated as? ResultWithDiagnostics.Success)?.value?.returnValue
+        if (returnValue is ResultValue.Error) {
+            val error = returnValue.error
+            throw PlanException(
+                "Plan script '${script.name}' stopped: ${error.message ?: error.javaClass.simpleName}",
+                cause = error,
             )
         }
         evaluated

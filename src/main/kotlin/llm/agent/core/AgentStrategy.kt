@@ -360,7 +360,12 @@ class StrategyContext(
 
         // Format the observation — only include result_uuid if the
         // result was successfully stored and can be retrieved later.
-        var result = ToolResultContext.formatCurrentResult(rawResult, stored, output.display)
+        var result = ToolResultContext.formatCurrentResult(
+            rawResult,
+            stored,
+            output.display,
+            tool.contextMaxChars ?: ToolResultContext.CONTEXT_MAX_CHARS,
+        )
         duplicateDetection?.toObservationPrefix(toolCall.name)?.let { prefix ->
             result = "$prefix\n\n$result"
         }
@@ -412,16 +417,15 @@ class StrategyContext(
         val seconds = "%.1f".format((task.durationMs ?: 0L) / 1000.0)
         // The mail is a database row, so it carries the output path, not the output: the
         // text is in the file and the agent reads it (or previews it via background_tasks).
+        // The first line stays under the wake board's 120-character preview so the path is
+        // visible there and the agent can act on the notice without another lookup.
         val body = buildString {
-            appendLine("[background tool finished] ${task.toolName} (task ${task.id.take(8)}) — " +
-                "${task.status} in ${seconds}s")
             val path = task.outputPath
             if (path != null) {
-                appendLine("Output saved to: $path")
-                appendLine("Read that file for the full output, or call background_tasks " +
-                    "with taskId=${task.id.take(8)} to preview its first lines.")
+                appendLine("${task.toolName} task ${task.id.take(8)} ${task.status} in ${seconds}s — output: $path")
+                appendLine("Read that file for the full output, or call background_tasks with taskId=${task.id.take(8)}.")
             } else {
-                appendLine("(no output file was recorded for this task)")
+                appendLine("${task.toolName} task ${task.id.take(8)} ${task.status} in ${seconds}s (no output file recorded)")
             }
         }
         try {

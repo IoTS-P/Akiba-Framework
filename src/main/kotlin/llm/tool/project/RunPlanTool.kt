@@ -12,6 +12,7 @@ import org.iotsplab.akiba.llm.tool.core.BackgroundTools
 import org.iotsplab.akiba.llm.tool.core.Tool
 import org.iotsplab.akiba.llm.tool.core.ToolParameter
 import org.iotsplab.akiba.managers.ConfigManager
+import org.iotsplab.akiba.managers.WorkspaceManager
 
 private val log = LogManager.getLogger("RunPlanTool")
 
@@ -71,6 +72,10 @@ fun RunPlanTool(parent: AgentModule): Tool = Tool(
         appendLine("returned with the exit code; the step journal is written next to the script as")
         appendLine("plans/run.jsonl. Keep plans resumable: createOrOpenProject + createPrograms skip")
         appendLine("what is already there.")
+        appendLine()
+        appendLine("While a plan runs, the conversation's open program is handed to the plan runner")
+        appendLine("(the project lock is exclusive once a program is open); program tools work again")
+        appendLine("after a foreground plan returns, and after the next turn for a background one.")
         appendLine()
         appendLine("A plan over many programs can take minutes or hours. If the work is expected to")
         appendLine("be long, pass background: true: the call returns at once with a task id, and the")
@@ -133,6 +138,11 @@ fun RunPlanTool(parent: AgentModule): Tool = Tool(
     }
     val configFile = writeChildConfig()
         ?: return@Tool "Error: this process has no loaded main configuration, so a plan cannot be launched."
+    // The plan runs in another JVM and opens its projects through Ghidra's project lock. While
+    // this conversation has a program open, this JVM holds that project exclusively, so the
+    // runner would fail with "Unable to lock project". Hand the project over for the run and
+    // take it back when the runner exits (the program is reopened, so tools keep working).
+    val handedOver = releaseWorkerProject(parent)
     val password = databasePassword()
 
     val command = mutableListOf(launcher.absolutePath, "-c", configFile.absolutePath)
@@ -150,19 +160,26 @@ fun RunPlanTool(parent: AgentModule): Tool = Tool(
         builder.start()
     } catch (e: Exception) {
         runCatching { Files.deleteIfExists(configFile.toPath()) }
+        if (!BackgroundTools.isInBackgroundTask()) restoreWorkerProject(parent, handedOver)
         return@Tool "Error: could not start the plan runner: ${e.message}"
     }
 
     val captured = StringBuilder()
+    // Captured here (on the tool's own thread): the reader below is another thread, where the
+    // background TaskLocal is empty, so it must address the task by id to stream live output.
+    val backgroundTaskId = BackgroundTools.currentTaskId()
     fun emit(line: String) {
         if (RUNNER_NOISE.any { it.containsMatchIn(line) }) return
         synchronized(captured) {
             val room = MAX_CAPTURE_CHARS - captured.length
             if (room > 0) captured.append(if (line.length <= room) line else line.substring(0, room))
         }
-        // Live progress for background_tasks while the plan runs.
-        BackgroundTools.appendOutput(line)
+        // Live progress for background_tasks and the output file while the plan runs.
+        if (backgroundTaskId != null) BackgroundTools.appendOutputFor(backgroundTaskId, line)
     }
+    // One line as soon as the run starts, so background_tasks and the output file show
+    // something while the plan runner JVM is still warming up.
+    emit("Running plan: ${if (requestedPath != null) requestedPath else savedRelative}\n")
     val reader = Thread({
         try {
             process.inputStream.bufferedReader(Charsets.UTF_8).use { input ->
@@ -207,6 +224,9 @@ fun RunPlanTool(parent: AgentModule): Tool = Tool(
     reader.join(2000)
     runCatching { Files.deleteIfExists(configFile.toPath()) }
     val exit = if (interrupted) -1 else runCatching { process.exitValue() }.getOrDefault(-1)
+    // A background run outlives the turn: taking the project back here could leave it held
+    // while the worker is idle. The next turn reopens the program from the session instead.
+    if (!BackgroundTools.isInBackgroundTask()) restoreWorkerProject(parent, handedOver)
 
     val output = synchronized(captured) { captured.toString() }
     return@Tool buildString {
@@ -261,10 +281,26 @@ private fun writeChildConfig(): File? = try {
     if (!ConfigManager.isConfigInitialized) {
         null
     } else {
-        val stripped = ConfigManager.config.copy(
+        val original = ConfigManager.config
+        val project = original.withGhidraProject
+        val stripped = original.copy(
             llm = null,
             tasks = emptyList(),
             globalPreTasks = emptyList(),
+            // Never hand the worker's real project to the plan runner: at startup it would try
+            // to open (or create and delete!) that project, which the worker has open. A plan
+            // opens the projects it names itself; this is only the startup log directory name.
+            withGhidraProject = (project ?: org.iotsplab.akiba.utils.WithGhidraProject()).copy(
+                name = "agent-plans",
+                mode = "new",
+                saveProject = false,
+                noCreateProgram = true,
+                overwriteProject = false,
+                deletePreviousProgram = false,
+                overwriteLog = false,
+                forkTo = null,
+                continueLog = null,
+            ),
         )
         val file = Files.createTempFile("akiba-plan-config-", ".json")
         runCatching {
@@ -290,3 +326,46 @@ private fun databasePassword(): String? =
         ?: runCatching {
             Files.readString(Path.of(System.getProperty("user.home"), ".akiba", "db_password")).trim()
         }.getOrNull()?.takeIf { it.isNotBlank() }
+
+/** The project/program this JVM handed to the plan runner, to take back when it exits. */
+private data class HandedOverProject(
+    val projectName: String?,
+    val projectRoot: Path?,
+    val programPath: String?,
+)
+
+/**
+ * Releases this JVM's Ghidra project so the plan runner can open it.
+ *
+ * Ghidra's local project lock is shared while only the project is open, but opening a program
+ * takes it exclusively: with a program open here, the runner's open fails with "Unable to
+ * lock project". Clearing [AgentModule.program] too keeps tools from touching a closed handle.
+ */
+private fun releaseWorkerProject(parent: AgentModule): HandedOverProject {
+    val projectName = runCatching { WorkspaceManager.projectName }.getOrNull()
+    val root = runCatching { Path.of(ConfigManager.projectConf.projectRoot).toAbsolutePath().normalize() }
+        .getOrNull()
+    val programPath = parent.program?.let { prog ->
+        runCatching { prog.domainFile?.pathname }.getOrNull()?.removePrefix("/") ?: prog.name
+    }
+    runCatching {
+        if (WorkspaceManager.isProjectInitialized) WorkspaceManager.releaseActiveProject()
+    }.onFailure { log.warn("run_plan: could not release the open project: {}", it.message) }
+    if (parent.program != null) parent.program = null
+    return HandedOverProject(projectName, root, programPath)
+}
+
+/** Reopens the project and program [releaseWorkerProject] let go, once the runner is done. */
+private fun restoreWorkerProject(parent: AgentModule, saved: HandedOverProject) {
+    val name = saved.projectName ?: return
+    val root = saved.projectRoot ?: return
+    try {
+        val project = WorkspaceManager.openOrCreateInteractiveProject(name, false, root)
+        val path = saved.programPath ?: return
+        val folder = path.substringBeforeLast('/', "")
+        val leaf = path.substringAfterLast('/')
+        parent.program = project.openProgram(if (folder.isEmpty()) "/" else "/$folder", leaf, false)
+    } catch (e: Exception) {
+        log.warn("run_plan: could not reopen the conversation's program: {}", e.message)
+    }
+}

@@ -597,6 +597,10 @@ abstract class AkibaModule (
             instance.replaceConfig(resolvedInMemoryConfig)
 
         instance.installRuntimeReport(childReport)
+        // Modules written with the usual five-argument constructor do not take skipDbWrite as
+        // a parameter, so `args[...]` never reached them and their updateData tried to write
+        // into a table that was never locked ("Table ... is not locked"). Set it directly.
+        instance.skipDbWrite = skipDbWrite
         if (!skipDbWrite && instance.hasResultTable) {
             try {
                 dbClient.createModuleTable(instance.dbTableName, instance.allDefinedDbColumns)

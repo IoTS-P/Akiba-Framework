@@ -51,7 +51,12 @@ object ToolResultContext {
         )
     }
 
-    fun formatCurrentResult(raw: String, stored: StoredResult, outputPath: String? = null): String {
+    fun formatCurrentResult(
+        raw: String,
+        stored: StoredResult,
+        outputPath: String? = null,
+        maxChars: Int = CONTEXT_MAX_CHARS,
+    ): String {
         val header = buildString {
             if (stored.truncated) {
                 appendLine("⚠️ TRUNCATED: The output (${stored.originalBytes} bytes) is too large for its output file.")
@@ -74,15 +79,17 @@ object ToolResultContext {
                 appendLine("The full output is saved in that file — read it with read_file when you need more than this view.")
             }
         }
-        val body = if (raw.length <= CONTEXT_MAX_CHARS) {
+        val headChars = minOf(CONTEXT_HEAD_CHARS, maxChars)
+        val tailChars = (maxChars - headChars).coerceAtLeast(0)
+        val body = if (raw.length <= maxChars) {
             raw
         } else {
             buildString {
-                append(raw.take(CONTEXT_HEAD_CHARS))
+                append(raw.take(headChars))
                 appendLine()
                 append(
                     "⚠️ TRUNCATED for context: total ${raw.length} characters; only the first " +
-                        "$CONTEXT_HEAD_CHARS and the last $CONTEXT_TAIL_CHARS are shown. "
+                        "$headChars and the last $tailChars are shown. "
                 )
                 if (outputPath != null) {
                     append("More is in $outputPath — read it with read_file.")
@@ -90,17 +97,28 @@ object ToolResultContext {
                     append("The rest was omitted.")
                 }
                 appendLine()
-                append(raw.takeLast(CONTEXT_TAIL_CHARS))
+                append(raw.takeLast(tailChars))
             }
         }
         return header + body
     }
 
+    /**
+     * Tools whose output is reference material the model asked for by name (a skill document,
+     * a file page, a stored result). Their text is kept whole even when it ages out of the
+     * recent-results window; squeezing it to 2k made the agent re-read every skill in
+     * fragments.
+     */
+    private val REFERENCE_TOOLS = setOf("read_skill", "read_workspace_file", "read_history_tool_call")
+
     fun compactHistoricalToolMessages(messages: List<AgentChatMessage>, keepRecentToolResults: Int = RECENT_FULL_TOOL_RESULTS): List<AgentChatMessage> {
         val toolIndexes = messages.indices.filter { messages[it].role == "tool" }
         val keep = toolIndexes.takeLast(keepRecentToolResults).toSet()
         return messages.mapIndexed { index, message ->
-            if (message.role != "tool" || index in keep || byteSize(message.content) <= HISTORICAL_CONTEXT_MAX_BYTES) {
+            if (message.role != "tool" || index in keep ||
+                message.toolName in REFERENCE_TOOLS ||
+                byteSize(message.content) <= HISTORICAL_CONTEXT_MAX_BYTES
+            ) {
                 message
             } else {
                 val outputPath = extractOutputFile(message.content)

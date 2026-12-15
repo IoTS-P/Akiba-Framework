@@ -121,6 +121,51 @@ class ToolOutputFilesTest {
     }
 
     @Test
+    fun `reference reads get a larger context limit so the whole document arrives`() {
+        val doc = "H".repeat(2000) + "M".repeat(8000) + "T".repeat(6000)
+        val stored = ToolResultContext.prepareForStorage(doc)
+        val defaultView = ToolResultContext.formatCurrentResult(doc, stored, "tool-outputs/a.log")
+        assertFalse(defaultView.contains("M".repeat(1000)), "default view drops the middle")
+        val wide = ToolResultContext.formatCurrentResult(doc, stored, "tool-outputs/a.log", maxChars = 20_000)
+        assertTrue(wide.contains("M".repeat(8000)), "wide view keeps the whole document")
+        assertFalse(wide.contains("TRUNCATED for context"))
+    }
+
+    @Test
+    fun `background output file exists empty and receives streamed text before it finishes`() {
+        val ws = Files.createTempDirectory("tool-output-stream")
+        val target = ToolOutputFiles.targetFor(ws, "run_plan", null)
+        ToolOutputFiles.touch(target)
+        assertTrue(Files.exists(target.file))
+        assertEquals(0L, Files.size(target.file))
+        ToolOutputFiles.appendStreamed(target, "Running plan: plans/a.kts\n")
+        assertEquals("Running plan: plans/a.kts\n", Files.readString(target.file))
+        ToolOutputFiles.save(target, "final text", ws)
+        assertEquals("final text", Files.readString(target.file))
+    }
+
+    @Test
+    fun `reference tool output is not compacted when it ages out of the recent window`() {
+        val longDoc = "D".repeat(9000)
+        val old = (1..5).map { i ->
+            org.iotsplab.akiba.llm.memory.AgentChatMessage(
+                role = "tool", content = "short $i", toolCallId = "c$i", toolName = "run_script",
+            )
+        }
+        val messages = listOf(
+            org.iotsplab.akiba.llm.memory.AgentChatMessage(
+                role = "tool", content = longDoc, toolCallId = "skill", toolName = "read_skill",
+            ),
+            org.iotsplab.akiba.llm.memory.AgentChatMessage(
+                role = "tool", content = longDoc, toolCallId = "script", toolName = "run_script",
+            ),
+        ) + old
+        val compacted = ToolResultContext.compactHistoricalToolMessages(messages)
+        assertEquals(longDoc, compacted[0].content, "skill text stays whole")
+        assertTrue(compacted[1].content.length < longDoc.length, "ordinary tool output is compacted")
+    }
+
+    @Test
     fun `background preview stops at 10 lines or 1024 bytes whichever is shorter`() {
         val twenty = (1..20).joinToString("\n") { "line $it" }
         val byLines = previewOutput(twenty)

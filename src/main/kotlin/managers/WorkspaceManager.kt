@@ -145,7 +145,7 @@ object WorkspaceManager: Closeable {
      * Returns `false` on the first step that fails.
      */
     @OptIn(ExperimentalPathApi::class)
-    fun initWorkspace(): Boolean {
+    fun initWorkspace(createProject: Boolean = true): Boolean {
         if (!initConfigs()) return false
 
         initRootLogger()
@@ -158,7 +158,10 @@ object WorkspaceManager: Closeable {
 
         if(!initializeGhidra()) return false
 
-        if(!initializeGhidraProject()) return false
+        // A plan opens the projects its verbs name; creating the configured/default project
+        // here collided with the worker's open project (and Ghidra's createProject tries to
+        // delete an existing one of that name) and left an empty Analysis-* project behind.
+        if (createProject && !initializeGhidraProject()) return false
 
         return true
     }
@@ -658,16 +661,18 @@ object WorkspaceManager: Closeable {
                 }
                 "new" -> {
                     proj = if (grpFile.exists()) {
-                        try {
-                            GhidraProject.openProject(grpFile.parent.absolutePathString(), projectName)
-                        } catch (_: Exception) {
-                            // This project may be temporary, so we may need to create a new project
-                            GhidraProject.createProject(
-                                Path.of(projectConf.projectRoot).toAbsolutePath().toString(),
-                                projectName, !projectConf.saveProject
-                            )
-                        }
+                        // An existing project is opened, never recreated: falling back to
+                        // createProject here made a locked/unreadable project get deleted
+                        // and replaced (GhidraProject.createProject calls
+                        // deletePreviousProject first), which cost a project's data once.
+                        GhidraProject.openProject(grpFile.parent.absolutePathString(), projectName)
                     } else {
+                        if (repFile.exists()) {
+                            globalLogger.error(
+                                "Project '$projectName' has a .rep directory but no .gpr; refusing to create over it"
+                            )
+                            return false
+                        }
                         GhidraProject.createProject(
                             Path.of(projectConf.projectRoot).toAbsolutePath().toString(),
                             projectName, !projectConf.saveProject

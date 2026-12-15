@@ -40,7 +40,8 @@ fun ManageProgramTool(parent: AgentModule): Tool = Tool(
     description = buildString {
         appendLine("Work with the programs in a Ghidra project.")
         appendLine("Actions:")
-        appendLine("  list     — every program in the project, with its program id")
+        appendLine("  list     — programs in the project with their ids; paged: limit (default 200),")
+        appendLine("             offset, filter (substring of the program path)")
         appendLine("  status   — one program's identity, language, compiler spec and format")
         appendLine("  languages — the language and compiler combinations this build can import as")
         appendLine("  open     — make a program the one this conversation is using (asks the user)")
@@ -62,6 +63,9 @@ fun ManageProgramTool(parent: AgentModule): Tool = Tool(
             enum = listOf("list", "status", "languages", "open", "copy", "move", "rename", "delete", "reimport", "import"),
         ),
         ToolParameter("project", "string", "Project name. Defaults to the conversation's project.", required = false),
+        ToolParameter("limit", "integer", "list: how many programs to return (default 200, max 1000).", required = false),
+        ToolParameter("offset", "integer", "list: skip this many matching programs (default 0).", required = false),
+        ToolParameter("filter", "string", "list: only programs whose path contains this text (case-insensitive).", required = false),
         ToolParameter("path", "string", "Program path inside the project, e.g. 'sub/fw.elf'.", required = false),
         ToolParameter("targetFolder", "string", "Folder to move or copy into; '' is the project root.", required = false),
         ToolParameter("newName", "string", "New name for rename or move.", required = false),
@@ -91,7 +95,7 @@ private const val TOOL_NAME = "manage_program"
  * analysed as if it were the original.
  */
 private val allowedArgs: Map<String, Set<String>> = mapOf(
-    "list" to setOf("project"),
+    "list" to setOf("project", "limit", "offset", "filter"),
     "status" to setOf("project", "path"),
     "languages" to emptySet(),
     "open" to setOf("project", "path"),
@@ -145,16 +149,32 @@ private suspend fun projectOf(parent: AgentModule, args: Map<String, Any?>): Str
 
 private fun listPrograms(parent: AgentModule, args: Map<String, Any?>): String = runBlocking {
     val project = projectOf(parent, args) ?: return@runBlocking failure("No project given and this conversation has none")
+    val limit = ((args["limit"] as? Number)?.toInt() ?: 200).coerceIn(1, 1000)
+    val offset = ((args["offset"] as? Number)?.toInt() ?: 0).coerceAtLeast(0)
+    val filter = (args["filter"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
     val entries = withContext(Dispatchers.IO) {
         ProjectPrograms.tree(project, projectsRoot()).filter { !it.folder }
-    }
-    val programs = entries.map { entry ->
+    }.let { all -> if (filter == null) all else all.filter { it.path?.contains(filter, ignoreCase = true) == true } }
+    // A project can hold tens of thousands of programs; a full listing is megabytes and
+    // overflows every output view. Page it and say how many there are in total.
+    val page = entries.drop(offset).take(limit)
+    val programs = page.map { entry ->
         mapOf(
             "path" to entry.path,
             "programId" to entry.programId,
         )
     }
-    AkibaJson.mapper.writeValueAsString(mapOf("success" to true, "project" to project, "programs" to programs))
+    AkibaJson.mapper.writeValueAsString(
+        mapOf(
+            "success" to true,
+            "project" to project,
+            "total" to entries.size,
+            "offset" to offset,
+            "returned" to programs.size,
+            "hasMore" to (offset + programs.size < entries.size),
+            "programs" to programs,
+        )
+    )
 }
 
 private suspend fun statusOf(parent: AgentModule, args: Map<String, Any?>): String {

@@ -35,8 +35,9 @@ class Main : Runnable {
         // Install colorful ANSI console, it seems that without it, the console can really print colors
         AnsiConsole.systemInstall()
 
-        // Initialize workspace
-        if (!WorkspaceManager.initWorkspace()) {
+        // Initialize workspace (a plan script opens its own projects, so it skips the
+        // default startup project)
+        if (!WorkspaceManager.initWorkspace(createProject = planScript == null)) {
             globalLogger.error("Failed to initialize workspace")
             return@runBlocking
         }
@@ -56,6 +57,7 @@ class Main : Runnable {
             }.onFailure {
                 globalLogger.warn("Plan started without the project index: ${it.message}")
             }
+            var failed = false
             try {
                 val scope = org.iotsplab.akiba.plan.PlanScope(
                     org.iotsplab.akiba.plan.CliPlanRuntime(),
@@ -64,10 +66,15 @@ class Main : Runnable {
                 org.iotsplab.akiba.plan.PlanCompiler().run(java.io.File(path), scope)
                 globalLogger.info("Plan finished: $path (journal beside the script)")
             } catch (e: Exception) {
+                failed = true
                 globalLogger.error("Plan failed: ${e.message}")
+                // The console line and the non-zero exit are what callers (run_plan, CI) see;
+                // without them a failed step inside the script still looked like success.
+                System.err.println("Plan failed: ${e.message}")
             } finally {
                 finally()
             }
+            if (failed) kotlin.system.exitProcess(1)
             return@runBlocking
         }
 

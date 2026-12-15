@@ -3,6 +3,7 @@ package org.iotsplab.akiba.llm.tool.core
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.FileTime
 import java.time.Instant
 import java.time.LocalDateTime
@@ -168,6 +169,33 @@ object ToolOutputFiles {
             i -= Character.charCount(cp)
         }
         return parts.joinToString("")
+    }
+
+    /** Creates [target] as an empty file so a background task's file exists while it runs. */
+    fun touch(target: Target) {
+        try {
+            target.file.parent?.let { Files.createDirectories(it) }
+            Files.write(target.file, ByteArray(0))
+        } catch (e: Exception) {
+            logger.warn("could not create tool output file {}: {}", target.file, e.message)
+        }
+    }
+
+    /**
+     * Appends text streamed by a running tool, up to [FILE_MAX_BYTES]. The final [save]
+     * replaces the file with the complete (head/tail) content, so this is only the live view.
+     */
+    fun appendStreamed(target: Target, text: String) {
+        try {
+            if (!Files.exists(target.file)) touch(target)
+            val current = Files.size(target.file)
+            if (current >= FILE_MAX_BYTES) return
+            val bytes = text.toByteArray(StandardCharsets.UTF_8)
+            if (current + bytes.size > FILE_MAX_BYTES) return
+            Files.write(target.file, bytes, StandardOpenOption.APPEND)
+        } catch (e: Exception) {
+            logger.warn("could not append tool output to {}: {}", target.file, e.message)
+        }
     }
 
     /** Deletes all but the [MAX_FILES] newest files in `<workspace>/tool-outputs`. */

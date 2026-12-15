@@ -220,6 +220,34 @@ object AgentBuilderComponents {
             description = "Check background tool tasks started in this conversation: status, elapsed time, output."
         ),
         ToolDescriptor(
+            name = "send_agent_message",
+            risk = "medium",
+            capabilities = setOf("SEND_MESSAGE"),
+            childEligible = false,
+            description = "Reply to a mailbox message (auto-acks the original)."
+        ),
+        ToolDescriptor(
+            name = "read_agent_messages",
+            risk = "low",
+            capabilities = setOf("READ_SESSION"),
+            childEligible = false,
+            description = "Read one mailbox message in full."
+        ),
+        ToolDescriptor(
+            name = "ack_agent_message",
+            risk = "low",
+            capabilities = setOf("UPDATE_SESSION"),
+            childEligible = false,
+            description = "Mark a mailbox message as handled without replying."
+        ),
+        ToolDescriptor(
+            name = "close_conversation",
+            risk = "medium",
+            capabilities = setOf("UPDATE_SESSION"),
+            childEligible = false,
+            description = "Close a mailbox conversation thread."
+        ),
+        ToolDescriptor(
             name = "spawn_sub_agent",
             risk = "high",
             capabilities = setOf("SPAWN_AGENT", "RECURSIVE"),

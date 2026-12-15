@@ -307,6 +307,9 @@ private fun ReadWorkspaceFileTool(parent: AkibaModule): Tool = Tool(
         )
     ),
     dedupStrategy = ToolDedupStrategy.RESULT_HASH,
+    // The caller asked for this text (a skill dump, a script, a tool output) and the tool
+    // already bounded it by maxChars/startLine/endLine; don't shrink its middle to the 8k view.
+    contextMaxChars = 32_000,
 ) { args ->
     val pathStr = args["path"] as? String
         ?: return@Tool "Error: 'path' parameter is required"

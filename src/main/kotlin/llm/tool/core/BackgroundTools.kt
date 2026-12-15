@@ -72,6 +72,9 @@ object BackgroundTools {
     /** The task the current thread is running, so a tool can push output while it works. */
     private val currentTask = ThreadLocal<String?>()
 
+    /** Where each running task's output goes, so streamed chunks reach the file live too. */
+    private val targets = ConcurrentHashMap<String, ToolOutputFiles.Target>()
+
     /**
      * How long a finished task stays listed (and its output readable), so the agent can look
      * back at a run after the completion message arrives.
@@ -124,6 +127,10 @@ object BackgroundTools {
         )
         tasks[task.id] = task
         streamed[task.id] = StringBuilder()
+        targets[task.id] = target
+        // The file exists from the start (empty), so a reader never gets "File not found"
+        // mid-run; streamed chunks below fill it while the tool works.
+        ToolOutputFiles.touch(target)
         publish(task)
 
         work.launch {
@@ -151,6 +158,7 @@ object BackgroundTools {
             tasks[finished.id] = finished
             finalOutputs[finished.id] = output.take(MAX_OUTPUT_CHARS)
             streamed.remove(finished.id)
+            targets.remove(finished.id)
             publish(finished)
             try {
                 onFinish(finished, output)
@@ -185,8 +193,15 @@ object BackgroundTools {
             tasks.remove(task.id)
             finalOutputs.remove(task.id)
             streamed.remove(task.id)
+            targets.remove(task.id)
         }
     }
+
+    /** True while the calling thread is executing a tool that was started in the background. */
+    fun isInBackgroundTask(): Boolean = currentTask.get() != null
+
+    /** Id of the background task this thread is executing, or null on a normal tool thread. */
+    fun currentTaskId(): String? = currentTask.get()
 
     /**
      * Appends [text] to the output of the task this thread is running.
@@ -196,14 +211,29 @@ object BackgroundTools {
      * Calls outside a background task, and anything past [MAX_OUTPUT_CHARS], are dropped.
      */
     fun appendOutput(text: String) {
-        if (text.isEmpty()) return
         val id = currentTask.get() ?: return
-        val buffer = streamed[id] ?: return
+        appendOutputFor(id, text)
+    }
+
+    /**
+     * Appends [text] to the output of [taskId].
+     *
+     * Tools that read data on a helper thread (the plan runner's reader) cannot use the
+     * thread-local [appendOutput]; they capture [currentTaskId] on the task thread and pass
+     * it here, so streamed progress reaches the preview and the output file while running.
+     */
+    fun appendOutputFor(taskId: String, text: String) {
+        if (text.isEmpty()) return
+        val buffer = streamed[taskId] ?: return
         synchronized(buffer) {
             val room = MAX_OUTPUT_CHARS - buffer.length
-            if (room <= 0) return
-            if (text.length <= room) buffer.append(text) else buffer.append(text, 0, room)
+            if (room > 0) {
+                if (text.length <= room) buffer.append(text) else buffer.append(text, 0, room)
+            }
         }
+        // Also write the live text to the output file, so the file is readable while the
+        // tool is still running (the completed run overwrites it with the final content).
+        targets[taskId]?.let { target -> ToolOutputFiles.appendStreamed(target, text) }
     }
 
     /**

@@ -18,7 +18,9 @@ fun ReadHistoryToolCallTool(agentDbClient: AgentDatabaseClient): Tool = Tool(
         ToolParameter("limit", "integer", "Maximum characters to return, capped at 40000. Default 40000.", required = false),
         ToolParameter("grep", "string", "Optional case-insensitive text to search for; returns nearby lines instead of offset paging.", required = false),
         ToolParameter("around", "integer", "Number of context lines around a grep match. Default 3.", required = false)
-    )
+    ),
+    // The tool itself pages at 40k per call; the 8k view would cut every page in half.
+    contextMaxChars = 40_000,
 ) { args ->
     val uuid = (args["uuid"] as? String)
         ?: (args["resultUuid"] as? String)

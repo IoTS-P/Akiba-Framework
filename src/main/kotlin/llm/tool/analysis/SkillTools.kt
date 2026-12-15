@@ -73,7 +73,10 @@ fun ReadSkillTool(username: String? = null, profile: AgentProfile = AgentProfile
         ToolParameter("fileName", "string", "Alias for path. Optional relative file path inside the skill.", required = false),
         ToolParameter("filename", "string", "Alias for path. Optional relative file path inside the skill.", required = false),
         ToolParameter("maxChars", "integer", "Maximum characters to return. Default 20000.", required = false)
-    )
+    ),
+    // Skill documents are reference material: the whole file (up to read_skill's own 20k
+    // default) must reach the model, not a head/tail window of the default 8k view.
+    contextMaxChars = 20_000,
 ) { args ->
     val user = username ?: "akiba"
     val skillId = firstStringArg(args, "skillId", "skill", "id")

@@ -557,12 +557,24 @@ fun applyMailboxDrain(
             message.kind == "note" &&
             message.subject?.startsWith("wake condition:") == true
 
-    val syntheticWakeNotes = newMessages.filter(::isSyntheticWakeNote) +
-        rawPendingMessages.filter(::isSyntheticWakeNote)
-    for (message in syntheticWakeNotes.distinctBy { it.messageId }) {
+    // A finished background tool is the same kind of thing: a job-completion notice, not a
+    // conversation that needs a reply. Shown once as [NEW], then auto-acked — otherwise it
+    // stays [PENDING] and the whole board repeats on every ReAct iteration (the worker had no
+    // ack tool to clear it). Notes left pending by older runs are cleaned up here too.
+    fun isBackgroundFinishNote(message: AgentDatabaseClient.MailboxMessageInfo): Boolean =
+        message.senderSessionId == SYSTEM_SESSION_UUID &&
+            message.kind == "note" &&
+            message.subject?.startsWith("background tool finished:") == true
+
+    fun isAutoAckedNote(message: AgentDatabaseClient.MailboxMessageInfo): Boolean =
+        isSyntheticWakeNote(message) || isBackgroundFinishNote(message)
+
+    val autoAckedNotes = newMessages.filter(::isAutoAckedNote) +
+        rawPendingMessages.filter(::isAutoAckedNote)
+    for (message in autoAckedNotes.distinctBy { it.messageId }) {
         mailboxService.ack(sessionId, message.messageId)
     }
-    val pendingMessages = rawPendingMessages.filterNot(::isSyntheticWakeNote)
+    val pendingMessages = rawPendingMessages.filterNot(::isAutoAckedNote)
 
     // 1b. Extract user-hint messages and deliver them directly as user
     //     messages (transient or persistent), bypassing the wake board:

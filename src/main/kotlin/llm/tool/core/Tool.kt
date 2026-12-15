@@ -92,6 +92,13 @@ class Tool(
      * number is large enough to matter.
      */
     val timeoutSeconds: ((Map<String, Any?>) -> Int)? = null,
+    /**
+     * Characters of this tool's output the model sees in one observation, or null for the
+     * default ([org.iotsplab.akiba.llm.agent.core.ToolResultContext.CONTEXT_MAX_CHARS]).
+     * Reference material — a skill document, a requested file read — is worth more context
+     * than an ordinary tool result and would lose its middle at the default limit.
+     */
+    val contextMaxChars: Int? = null,
     val execute: (Map<String, Any?>) -> String
 ) {
     private val mapper = AkibaJson.mapper
