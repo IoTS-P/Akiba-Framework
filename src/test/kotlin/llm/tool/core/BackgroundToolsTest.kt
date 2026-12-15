@@ -81,6 +81,43 @@ class BackgroundToolsTest {
     }
 
     @Test
+    fun `a running task can stream output that the inspector can read before it ends`() {
+        val released = CountDownLatch(1)
+        val streamedOne = CountDownLatch(1)
+        val tool = Tool(name = "printer", description = "prints while it runs") {
+            BackgroundTools.appendOutput("line one\n")
+            streamedOne.countDown()
+            released.await(5, TimeUnit.SECONDS)
+            "final text"
+        }
+        val finished = CountDownLatch(1)
+        val task = BackgroundTools.launch("session-3", tool, emptyMap()) { _, _ -> finished.countDown() }
+        assertTrue(streamedOne.await(5, TimeUnit.SECONDS))
+        assertTrue(
+            BackgroundTools.outputOf(task.id) == "line one\n",
+            "streamed output should be readable while running: ${BackgroundTools.outputOf(task.id)}",
+        )
+        released.countDown()
+        assertTrue(finished.await(5, TimeUnit.SECONDS))
+        assertEquals("final text", BackgroundTools.outputOf(task.id), "finished task shows its result")
+        // Outside a background task the call is simply ignored.
+        BackgroundTools.appendOutput("stray")
+    }
+
+    @Test
+    fun `output is capped so a runaway printer cannot grow it without bound`() {
+        val tool = Tool(name = "silly", description = "prints far too much") {
+            val chunk = "x".repeat(10_000)
+            repeat(200) { BackgroundTools.appendOutput(chunk) }
+            "done"
+        }
+        val finished = CountDownLatch(1)
+        val task = BackgroundTools.launch("session-4", tool, emptyMap()) { _, _ -> finished.countDown() }
+        assertTrue(finished.await(5, TimeUnit.SECONDS))
+        assertTrue(BackgroundTools.outputOf(task.id).length <= BackgroundTools.MAX_OUTPUT_CHARS)
+    }
+
+    @Test
     fun `a failing background call is reported as failed, not thrown`() {
         val finished = AtomicReference<BackgroundToolTask>()
         val latch = CountDownLatch(1)

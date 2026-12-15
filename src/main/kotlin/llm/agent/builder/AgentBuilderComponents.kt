@@ -206,6 +206,20 @@ object AgentBuilderComponents {
             description = "Run another Akiba module on the same binary. Side-effecting."
         ),
         ToolDescriptor(
+            name = "run_plan",
+            risk = "high",
+            capabilities = setOf("EXEC_PLAN", "WRITE_FS", "WRITE_DB"),
+            childEligible = false,
+            description = "Run a Plan DSL batch script (create projects, import binaries, run modules) in its own JVM."
+        ),
+        ToolDescriptor(
+            name = "background_tasks",
+            risk = "low",
+            capabilities = setOf("READ_TASK", "READ_SESSION"),
+            childEligible = true,
+            description = "Check background tool tasks started in this conversation: status, elapsed time, output."
+        ),
+        ToolDescriptor(
             name = "spawn_sub_agent",
             risk = "high",
             capabilities = setOf("SPAWN_AGENT", "RECURSIVE"),

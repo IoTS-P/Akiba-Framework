@@ -60,8 +60,26 @@ object BackgroundTools {
     private val tasks = ConcurrentHashMap<String, BackgroundToolTask>()
     private val work = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    /** How long a finished task stays listed, so a late poll still sees how it ended. */
-    private const val KEEP_FINISHED_MS = 60_000L
+    /** Live output streamed by the running tool via [appendOutput]. */
+    private val streamed = ConcurrentHashMap<String, StringBuilder>()
+
+    /** Final output of a finished task, capped at [MAX_OUTPUT_CHARS]. */
+    private val finalOutputs = ConcurrentHashMap<String, String>()
+
+    /** The task the current thread is running, so a tool can push output while it works. */
+    private val currentTask = ThreadLocal<String?>()
+
+    /**
+     * How long a finished task stays listed (and its output readable), so the agent can look
+     * back at a run after the completion message arrives.
+     */
+    private const val KEEP_FINISHED_MS = 10 * 60_000L
+
+    /**
+     * Output kept per task: 1 MiB. Enough to read a whole plan's console output, small enough
+     * that a runaway printer cannot fill memory or disk — the rest is dropped, not rotated.
+     */
+    const val MAX_OUTPUT_CHARS = 1_048_576
 
     /** Output kept for the one-line panel summary (the mailbox gets the whole result). */
     private const val SUMMARY_CHARS = 300
@@ -96,9 +114,11 @@ object BackgroundTools {
             startedAt = System.currentTimeMillis(),
         )
         tasks[task.id] = task
+        streamed[task.id] = StringBuilder()
         publish(task)
 
         work.launch {
+            currentTask.set(task.id)
             val started = System.currentTimeMillis()
             var output = ""
             var failed = false
@@ -108,6 +128,8 @@ object BackgroundTools {
             } catch (e: Throwable) {
                 failed = true
                 output = "Tool '${tool.name}' execution error: ${e.message ?: e.javaClass.simpleName}"
+            } finally {
+                currentTask.remove()
             }
             val finished = task.copy(
                 status = if (failed) BackgroundToolTask.FAILED else BackgroundToolTask.DONE,
@@ -117,6 +139,8 @@ object BackgroundTools {
                 error = if (failed) output.take(SUMMARY_CHARS) else null,
             )
             tasks[finished.id] = finished
+            finalOutputs[finished.id] = output.take(MAX_OUTPUT_CHARS)
+            streamed.remove(finished.id)
             publish(finished)
             try {
                 onFinish(finished, output)
@@ -146,7 +170,40 @@ object BackgroundTools {
 
     private fun prune() {
         val cutoff = System.currentTimeMillis() - KEEP_FINISHED_MS
-        tasks.values.removeIf { it.finishedAt != null && it.finishedAt < cutoff }
+        val stale = tasks.values.filter { it.finishedAt != null && it.finishedAt < cutoff }
+        stale.forEach { task ->
+            tasks.remove(task.id)
+            finalOutputs.remove(task.id)
+            streamed.remove(task.id)
+        }
+    }
+
+    /**
+     * Appends [text] to the output of the task this thread is running.
+     *
+     * Tools that read from a long-running source (a child process, a loop over many files) call
+     * this as data arrives, so `background_tasks` can show progress before the call returns.
+     * Calls outside a background task, and anything past [MAX_OUTPUT_CHARS], are dropped.
+     */
+    fun appendOutput(text: String) {
+        if (text.isEmpty()) return
+        val id = currentTask.get() ?: return
+        val buffer = streamed[id] ?: return
+        synchronized(buffer) {
+            val room = MAX_OUTPUT_CHARS - buffer.length
+            if (room <= 0) return
+            if (text.length <= room) buffer.append(text) else buffer.append(text, 0, room)
+        }
+    }
+
+    /**
+     * A task's output: the final result when it has finished, otherwise what it has streamed
+     * so far. Empty when there is nothing yet (or the task is unknown/expired).
+     */
+    fun outputOf(taskId: String): String {
+        finalOutputs[taskId]?.let { return it }
+        val buffer = streamed[taskId] ?: return ""
+        return synchronized(buffer) { buffer.toString() }
     }
 
     private fun isErrorOutput(toolName: String, output: String): Boolean =

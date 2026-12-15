@@ -8,6 +8,11 @@ one binary".
 
 ## Running a plan
 
+Inside an agent conversation, use the `run_plan` tool (`path` or `code`; pure code is saved to
+`plans/` in the conversation workspace first). It runs the plan in its own JVM, streams the
+console output, and takes `background: true` for long runs; `background_tasks` then reports
+status, elapsed time and output. The CLI form below is what the tool launches:
+
 ```shell
 cd /home/akiba/akiba_framework        # `ghidra_projects` is resolved from the working directory
 bin/akiba -c <main-config.json>@/main --db-password "$(cat ~/.akiba/db_password)" -p plan.kts

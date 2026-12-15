@@ -18,7 +18,9 @@ import org.iotsplab.akiba.llm.tool.coordination.AwaitMultipleChildrenTool
 import org.iotsplab.akiba.llm.tool.coordination.GetAgentStatusTool
 import org.iotsplab.akiba.llm.tool.coordination.ListSubAgentsTool
 import org.iotsplab.akiba.llm.tool.coordination.SpawnSubAgentTool
+import org.iotsplab.akiba.llm.tool.project.BackgroundTasksTool
 import org.iotsplab.akiba.llm.tool.project.ManageProgramTool
+import org.iotsplab.akiba.llm.tool.project.RunPlanTool
 import org.iotsplab.akiba.llm.tool.history.QueryMemoriesTool
 import org.iotsplab.akiba.llm.tool.history.QuerySessionHistoryTool
 import org.iotsplab.akiba.llm.tool.history.ReadHistoryToolCallTool
@@ -52,6 +54,8 @@ object BuiltInTools {
      */
     fun all(parent: AgentModule, agentDbClient: AgentDatabaseClient, username: String? = null): List<Tool> = listOf(
         RunModuleTool(parent),
+        RunPlanTool(parent),
+        BackgroundTasksTool(parent),
         IdentifyArchitectureTool(parent),
         SpawnSubAgentTool(parent, agentDbClient),
         ListSubAgentsTool(parent, agentDbClient),
