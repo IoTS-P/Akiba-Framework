@@ -23,7 +23,7 @@ import org.iotsplab.akiba.llm.client.LLM_ATTEMPT_TIMEOUT_MS
 import org.iotsplab.akiba.llm.skill.SkillManager
 import org.iotsplab.akiba.utils.AkibaJson
 
-/** Whose skills count: the service account, which is the one the tools read for. */
+/** Fallback skill namespace when the request carries no signed-in user. */
 private const val SKILL_OWNER = "akiba"
 
 /** Default ReAct budget; a module may raise it, the settings panel shows the base. */
@@ -36,6 +36,8 @@ private const val DEFAULT_ITERATIONS = 10
 internal fun capabilitiesPayload(
     scripts: List<AgentDatabaseClient.ScriptInfo>,
     profile: AgentProfile = AgentProfile.BUILT_IN,
+    /** Whose skill directory to list — the tools run for the signed-in user, so this must be them too. */
+    skillOwner: String = SKILL_OWNER,
 ): Map<String, Any?> {
     val tools = AgentBuilderComponents.toolDescriptors.values
         .sortedBy { it.name }
@@ -50,7 +52,7 @@ internal fun capabilitiesPayload(
             )
         }
 
-    val skills = runCatching { SkillManager.listSkills(SKILL_OWNER) }
+    val skills = runCatching { SkillManager.listSkills(skillOwner) }
         .getOrElse { emptyList() }
         .sortedBy { it.id }
         .map { info ->
@@ -224,9 +226,13 @@ internal fun Route.agentCapabilitiesRoutes(daemonHost: String, daemonPort: Int) 
             }
         } ?: AgentProfile.BUILT_IN
 
+        // The panel lists the skills the conversation's tools can actually read: those live
+        // under the signed-in user, the same name the worker registers the tools with.
+        // Listing a fixed "akiba" namespace showed the panel empty while Skills showed the skill.
+        val skillOwner = call.currentUsernameOrNull() ?: SKILL_OWNER
         // Nested maps through ContentNegotiation have bitten this codebase before
         // (/api/languages), so the JSON is built here where a test can see it.
-        val body = capabilitiesPayload(scripts, profile).toMutableMap()
+        val body = capabilitiesPayload(scripts, profile, skillOwner).toMutableMap()
         body["profileError"] = profileError
         val payload = AkibaJson.mapper.writeValueAsString(body)
         call.respondText(payload, ContentType.Application.Json)
