@@ -16,10 +16,16 @@ import org.iotsplab.akiba.llm.memory.ChatMemory
 import org.iotsplab.akiba.llm.memory.MemoryManager
 import org.iotsplab.akiba.llm.memory.MemoryScope
 import org.iotsplab.akiba.llm.memory.MemoryType
+import org.iotsplab.akiba.llm.tool.core.BackgroundToolTask
+import org.iotsplab.akiba.llm.tool.core.BackgroundTools
+import org.iotsplab.akiba.llm.tool.core.Tool
 import org.iotsplab.akiba.llm.tool.core.ToolRegistry
 import org.iotsplab.akiba.llm.tool.core.ToolRunner
 
 private val strategyLog: org.apache.logging.log4j.Logger = LogManager.getLogger(AgentStrategy::class.java)
+
+/** Longest tool result copied into a background-completion mailbox message. */
+private const val MAX_BACKGROUND_RESULT_CHARS = 8000
 
 // ============================================================
 //  Agent Strategy — interface
@@ -277,6 +283,12 @@ class StrategyContext(
             toolCall.name, toolCall.argumentsJson, toolCall.arguments, stats.iterations
         )
 
+        // `background: true` means the call leaves this turn behind: it starts on its own
+        // scope and its result comes back as mailbox mail, so nothing here waits on it.
+        if (tool.backgroundRequested(toolCall.arguments)) {
+            return startInBackground(toolCall, tool)
+        }
+
         // A tool blocks its thread, so the time limit has to come from outside it: the
         // runner owns a thread per call, and can interrupt it when the limit passes.
         val outcome = ToolRunner.run(tool, toolCall.arguments, sessionId)
@@ -361,6 +373,59 @@ class StrategyContext(
         }
 
         return ToolResult(result, durationMs, rawResult, duplicateDetection)
+    }
+
+    /**
+     * Starts [toolCall] behind this turn and returns the one line the model gets to see.
+     *
+     * The task is not tied to this run: it keeps going when the turn ends, and its result is
+     * mailed to the session when it finishes. A running agent drains that mail on its next
+     * iteration; a parked one is resumed by the mailbox dispatcher.
+     */
+    private fun startInBackground(toolCall: ParsedToolCall, tool: Tool): ToolResult {
+        val task = BackgroundTools.launch(
+            sessionId = sessionId ?: "",
+            tool = tool,
+            args = toolCall.arguments,
+        ) { finished, output -> notifyBackgroundResult(finished, output) }
+        stats.toolCallsMade++
+        val text = "Started '${toolCall.name}' in the background (task ${task.id.take(8)}). " +
+            "It keeps running whether or not this turn ends; do not wait for it or repeat the call. " +
+            "Its result will arrive in this conversation as a message when it finishes."
+        transcript?.writeToolResult(toolCall.name, text, 0L)
+        return ToolResult(text, 0L, text)
+    }
+
+    /** Sends a finished background task's result to its session's mailbox. */
+    private fun notifyBackgroundResult(task: BackgroundToolTask, output: String) {
+        val db = agentDbClient ?: return
+        val owner = task.sessionId.takeIf { it.isNotBlank() } ?: return
+        val seconds = "%.1f".format((task.durationMs ?: 0L) / 1000.0)
+        val body = buildString {
+            appendLine("[background tool finished] ${task.toolName} (task ${task.id.take(8)}) — " +
+                "${task.status} in ${seconds}s")
+            appendLine()
+            appendLine("Result:")
+            appendLine(output.take(MAX_BACKGROUND_RESULT_CHARS))
+            if (output.length > MAX_BACKGROUND_RESULT_CHARS) {
+                appendLine()
+                appendLine("(truncated: ${output.length} characters in total)")
+            }
+        }
+        try {
+            db.sendMailboxMessage(
+                senderSessionId = "system",
+                recipientSessionId = owner,
+                kind = "note",
+                subject = "background tool finished: ${task.toolName}",
+                body = body,
+            )
+        } catch (e: Exception) {
+            strategyLog.warn(
+                "could not tell session {} that background '{}' finished: {}",
+                owner, task.toolName, e.message,
+            )
+        }
     }
 
     // Backward-compatible wrapper

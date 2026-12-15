@@ -1,0 +1,99 @@
+package org.iotsplab.akiba.llm.tool.core
+
+import dev.langchain4j.model.chat.request.json.JsonBooleanSchema
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+
+/** The runtime-provided `background` switch every tool accepts. */
+class BackgroundToolsTest {
+
+    private fun echoTool() = Tool(
+        name = "echo",
+        description = "echo the text back",
+        parameters = listOf(ToolParameter("text", "string", "what to say")),
+    ) { args -> "echo:" + (args["text"] ?: "") }
+
+    @Test
+    fun `every tool advertises an optional boolean background switch`() {
+        val spec = assertNotNull(echoTool().toToolSpecification().parameters())
+        val switch = spec.properties()["background"]
+        assertTrue(switch is JsonBooleanSchema, "background must be a boolean parameter")
+        assertFalse(spec.required().contains("background"), "background is optional")
+    }
+
+    @Test
+    fun `background is recognised from booleans, strings and numbers`() {
+        val tool = echoTool()
+        assertTrue(tool.backgroundRequested(mapOf("background" to true)))
+        assertTrue(tool.backgroundRequested(mapOf("background" to "true")))
+        assertTrue(tool.backgroundRequested(mapOf("background" to "yes")))
+        assertTrue(tool.backgroundRequested(mapOf("background" to 1)))
+        assertFalse(tool.backgroundRequested(mapOf("background" to false)))
+        assertFalse(tool.backgroundRequested(mapOf("background" to "false")))
+        assertFalse(tool.backgroundRequested(emptyMap()))
+    }
+
+    @Test
+    fun `the switch reaches the runtime but not the tool body`() {
+        val seen = AtomicReference<Map<String, Any?>>()
+        val tool = Tool(name = "spy", description = "record its args") { args ->
+            seen.set(args)
+            "ok"
+        }
+        val out = tool.safeExecute(mapOf("background" to true))
+        assertTrue(out == "ok", "a background call must not be an argument error: $out")
+        assertEquals(emptyMap(), seen.get(), "the tool never asked for the switch")
+    }
+
+    @Test
+    fun `a background call runs on its own and reports its result`() {
+        val finished = AtomicReference<BackgroundToolTask>()
+        val output = AtomicReference<String>()
+        val latch = CountDownLatch(1)
+        val tool = Tool(name = "slow_echo", description = "waits for the latch", parameters = listOf(
+            ToolParameter("text", "string", "what to say"),
+        )) { args ->
+            Thread.sleep(50)
+            "done:" + (args["text"] ?: "")
+        }
+
+        val task = BackgroundTools.launch("session-1", tool, mapOf("text" to "hi", "background" to true)) { t, out ->
+            finished.set(t)
+            output.set(out)
+            latch.countDown()
+        }
+
+        assertTrue(latch.await(5, TimeUnit.SECONDS), "the background call never finished")
+        assertEquals("done:hi", output.get())
+        val done = assertNotNull(finished.get())
+        assertEquals(BackgroundToolTask.DONE, done.status)
+        assertEquals("slow_echo", done.toolName)
+        assertNotNull(done.finishedAt)
+        assertEquals(task.id, done.id)
+        assertTrue(BackgroundTools.list("session-1").any { it.id == task.id })
+        assertTrue(BackgroundTools.list("other-session").none { it.id == task.id })
+    }
+
+    @Test
+    fun `a failing background call is reported as failed, not thrown`() {
+        val finished = AtomicReference<BackgroundToolTask>()
+        val latch = CountDownLatch(1)
+        val tool = Tool(name = "explode", description = "throws") { error("boom") }
+
+        BackgroundTools.launch("session-2", tool, emptyMap()) { t, _ ->
+            finished.set(t)
+            latch.countDown()
+        }
+
+        assertTrue(latch.await(5, TimeUnit.SECONDS))
+        val done = assertNotNull(finished.get())
+        assertEquals(BackgroundToolTask.FAILED, done.status)
+        assertTrue(done.error?.contains("boom") == true, "error text should say why: ${done.error}")
+    }
+}

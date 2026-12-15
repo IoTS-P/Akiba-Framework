@@ -15,6 +15,9 @@ import org.iotsplab.akiba.utils.AkibaJson
 //  Tool — definition
 // ============================================================
 
+/** Name of the runtime-provided argument every tool accepts to run behind the turn. */
+const val BACKGROUND_ARG: String = "background"
+
 /**
  * Describes a single parameter accepted by a [Tool].
  */
@@ -91,6 +94,33 @@ class Tool(
     private val mapper = AkibaJson.mapper
 
     /**
+     * The one parameter every tool has whether or not its author declared it.
+     *
+     * A background call returns at once; the work keeps running behind the turn and its result
+     * reaches the agent later as a message. It belongs to the runtime, not to the individual
+     * tool, hence the uniform schema rather than each tool repeating it.
+     */
+    val backgroundParameter: ToolParameter = ToolParameter(
+        name = BACKGROUND_ARG,
+        type = "boolean",
+        description = "Run in the background: return immediately, keep working, and receive a " +
+            "message with the result when this finishes. Use for long jobs (a batch, a build, " +
+            "a slow scan) instead of waiting on them.",
+        required = false,
+    )
+
+    /** [parameters] plus the runtime-provided background switch. */
+    val allParameters: List<ToolParameter> = parameters + backgroundParameter
+
+    /** True when this call asked to run in the background. */
+    fun backgroundRequested(args: Map<String, Any?>): Boolean = when (val value = args[BACKGROUND_ARG]) {
+        true -> true
+        is String -> value.equals("true", ignoreCase = true) || value == "1" || value.equals("yes", ignoreCase = true)
+        is Number -> value.toInt() != 0
+        else -> false
+    }
+
+    /**
      * Generate a JSON Schema description of this tool for LLM tool-calling.
      *
      * The output follows the OpenAI function-calling format, which is
@@ -104,7 +134,7 @@ class Tool(
         val properties = mutableMapOf<String, Any>()
         val required = mutableListOf<String>()
 
-        for (param in parameters) {
+        for (param in allParameters) {
             val prop = mutableMapOf<String, Any>(
                 "type" to param.type,
                 "description" to param.description
@@ -145,7 +175,7 @@ class Tool(
         val properties = JsonObjectSchema.builder()
         val required = mutableListOf<String>()
 
-        for (param in parameters) {
+        for (param in allParameters) {
             properties.addProperty(param.name, toSchemaElement(param))
             if (param.required) required.add(param.name)
         }
@@ -194,17 +224,18 @@ class Tool(
     fun safeExecute(args: Map<String, Any?>): String {
         validateArguments(args)?.let { return it }
         return try {
-            execute(args)
+            // The switch is the runtime's; a tool never asked for it and should not see it.
+            execute(args - BACKGROUND_ARG)
         } catch (e: Exception) {
             "Tool '$name' execution error: ${e.message}"
         }
     }
 
     private fun validateArguments(args: Map<String, Any?>): String? {
-        val schemaNames = parameters.map { it.name }.toSet()
+        val schemaNames = allParameters.map { it.name }.toSet()
         val provided = args.keys.sorted()
 
-        val missing = parameters
+        val missing = allParameters
             .filter { it.required && (!args.containsKey(it.name) || args[it.name] == null) }
             .map { it.name }
         if (missing.isNotEmpty()) {
@@ -217,7 +248,7 @@ class Tool(
             }
         }
 
-        for (param in parameters) {
+        for (param in allParameters) {
             val value = args[param.name]
             val enum = param.enum
             if (enum != null && value is String && enum.none { it.equals(value, ignoreCase = false) }) {

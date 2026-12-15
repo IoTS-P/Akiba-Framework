@@ -271,6 +271,12 @@ object StreamingChunkPusher {
     }
 
     /**
+     * The server's HTTP port when this JVM is a worker pushing to it, or null when this JVM
+     * is the server itself (its own state is the shared one).
+     */
+    fun pushPort(): Int? = serverPort()
+
+    /**
      * Publish a single streaming chunk.  Never blocks the caller.
      *
      * @param sessionId the agent session this chunk belongs to.

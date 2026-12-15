@@ -288,4 +288,63 @@ internal fun Route.agentHumanRoutes(daemonHost: String, daemonPort: Int) {
         }
     }
 
+
+    // ------ Background tool tasks -------------------------------------------
+    //
+    // A call made with `background: true` returns at once and keeps running behind the
+    // turn. The panel above the composer lists what is still running for the conversation;
+    // this is the only place that state is visible from outside the process running it.
+    get("/agent/background-tools") {
+        if (!call.requireAuthenticated()) return@get
+        val sessionId = call.request.queryParameters["sessionId"]?.takeIf { it.isNotBlank() }
+        val tasks = org.iotsplab.akiba.llm.tool.core.BackgroundTools.list(sessionId).map { task ->
+            BackgroundTaskDto(
+                id = task.id,
+                sessionId = task.sessionId,
+                toolName = task.toolName,
+                argsSummary = task.argsSummary,
+                startedAt = task.startedAt,
+                status = task.status,
+                finishedAt = task.finishedAt,
+                durationMs = task.durationMs,
+                resultSummary = task.resultSummary,
+                error = task.error,
+            )
+        }
+        call.respond(mapOf("tasks" to tasks))
+    }
+
+    // ------ Internal: a worker mirrors one background task here -------------
+    post("/agent/internal/background-tool") {
+        val instance = call.requireInstanceHeader() ?: return@post
+        if (instance.isBlank()) {
+            call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing instance header"))
+            return@post
+        }
+        val dto = try {
+            call.receive<BackgroundTaskDto>()
+        } catch (e: Exception) {
+            call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Invalid background task: ${e.message}"))
+            return@post
+        }
+        if (dto.id.isBlank()) {
+            call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing task id"))
+            return@post
+        }
+        org.iotsplab.akiba.llm.tool.core.BackgroundTools.upsert(
+            org.iotsplab.akiba.llm.tool.core.BackgroundToolTask(
+                id = dto.id,
+                sessionId = dto.sessionId,
+                toolName = dto.toolName,
+                argsSummary = dto.argsSummary,
+                startedAt = dto.startedAt,
+                status = dto.status,
+                finishedAt = dto.finishedAt,
+                durationMs = dto.durationMs,
+                resultSummary = dto.resultSummary,
+                error = dto.error,
+            )
+        )
+        call.respond(mapOf("status" to "ok"))
+    }
 }

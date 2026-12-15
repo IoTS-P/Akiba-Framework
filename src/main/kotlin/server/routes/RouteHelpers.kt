@@ -277,6 +277,7 @@ private val INTERNAL_WORKER_PATHS = setOf(
     "/api/agent/internal/turn/next",
     "/api/agent/internal/turn/finished",
     "/api/agent/internal/project/index",
+    "/api/agent/internal/background-tool",
 )
 
 /**

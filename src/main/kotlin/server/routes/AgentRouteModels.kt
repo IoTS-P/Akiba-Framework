@@ -311,3 +311,18 @@ internal data class ManualAgentWorkerConfig(
     val llm: org.iotsplab.akiba.managers.TurnBroker.TurnLlm? = null,
 )
 
+
+
+/** One background tool task, as the panel lists it and as a worker reports it. */
+data class BackgroundTaskDto(
+    val id: String = "",
+    val sessionId: String = "",
+    val toolName: String = "",
+    val argsSummary: String = "",
+    val startedAt: Long = 0L,
+    val status: String = "running",
+    val finishedAt: Long? = null,
+    val durationMs: Long? = null,
+    val resultSummary: String? = null,
+    val error: String? = null,
+)

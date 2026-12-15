@@ -1,0 +1,219 @@
+package org.iotsplab.akiba.llm.tool.core
+
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import java.time.Duration
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import org.apache.logging.log4j.LogManager
+import org.iotsplab.akiba.llm.agent.stream.StreamingChunkPusher
+import org.iotsplab.akiba.utils.AkibaJson
+import org.iotsplab.akiba.utils.InternalToken
+
+/**
+ * One tool call that was started behind its turn.
+ *
+ * [status] is [RUNNING] until the call returns, then [DONE] or [FAILED]. The result itself is
+ * not kept in full here: the UI only needs enough to say what happened, and the full text goes
+ * to the agent's mailbox.
+ */
+data class BackgroundToolTask(
+    val id: String,
+    val sessionId: String,
+    val toolName: String,
+    val argsSummary: String,
+    val startedAt: Long,
+    val status: String = RUNNING,
+    val finishedAt: Long? = null,
+    val durationMs: Long? = null,
+    val resultSummary: String? = null,
+    val error: String? = null,
+) {
+    companion object {
+        const val RUNNING = "running"
+        const val DONE = "done"
+        const val FAILED = "failed"
+    }
+}
+
+/**
+ * Registry and launcher for tool calls that run in the background.
+ *
+ * A background call is launched on [work], a scope of its own: the turn that started it can
+ * finish (or be cancelled) without stopping it. When the call returns, [launch]'s callback
+ * runs with the finished task and its full output — the agent strategy uses that to put the
+ * result in the session's mailbox. The registry exists for the UI: each process keeps its own
+ * and a worker forwards its updates to the server, whose copy the frontend polls.
+ */
+object BackgroundTools {
+
+    private val logger = LogManager.getLogger(BackgroundTools::class.java)
+    private val mapper = AkibaJson.mapper
+
+    private val tasks = ConcurrentHashMap<String, BackgroundToolTask>()
+    private val work = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /** How long a finished task stays listed, so a late poll still sees how it ended. */
+    private const val KEEP_FINISHED_MS = 60_000L
+
+    /** Output kept for the one-line panel summary (the mailbox gets the whole result). */
+    private const val SUMMARY_CHARS = 300
+
+    private val http: HttpClient = HttpClient.newBuilder()
+        .connectTimeout(Duration.ofSeconds(2))
+        .build()
+
+    /** Serial sender for worker → server updates; never blocks the calling thread. */
+    private val pusher = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "background-tool-push").apply { isDaemon = true }
+    }
+
+    /**
+     * Starts [tool] with [args] in the background.
+     *
+     * @param sessionId the conversation that owns the call (blank when there is none: the task
+     *                  still runs and is listed, but there is nobody to notify)
+     * @param onFinish  called once with the finished task and its full output
+     */
+    fun launch(
+        sessionId: String,
+        tool: Tool,
+        args: Map<String, Any?>,
+        onFinish: (BackgroundToolTask, String) -> Unit,
+    ): BackgroundToolTask {
+        val task = BackgroundToolTask(
+            id = UUID.randomUUID().toString(),
+            sessionId = sessionId,
+            toolName = tool.name,
+            argsSummary = summarizeArgs(args - BACKGROUND_ARG),
+            startedAt = System.currentTimeMillis(),
+        )
+        tasks[task.id] = task
+        publish(task)
+
+        work.launch {
+            val started = System.currentTimeMillis()
+            var output = ""
+            var failed = false
+            try {
+                output = tool.safeExecute(args)
+                failed = isErrorOutput(tool.name, output)
+            } catch (e: Throwable) {
+                failed = true
+                output = "Tool '${tool.name}' execution error: ${e.message ?: e.javaClass.simpleName}"
+            }
+            val finished = task.copy(
+                status = if (failed) BackgroundToolTask.FAILED else BackgroundToolTask.DONE,
+                finishedAt = System.currentTimeMillis(),
+                durationMs = System.currentTimeMillis() - started,
+                resultSummary = output.take(SUMMARY_CHARS),
+                error = if (failed) output.take(SUMMARY_CHARS) else null,
+            )
+            tasks[finished.id] = finished
+            publish(finished)
+            try {
+                onFinish(finished, output)
+            } catch (e: Exception) {
+                logger.warn("background '{}' finished but its notification failed: {}", tool.name, e.message)
+            }
+            prune()
+        }
+        return task
+    }
+
+    /** Tasks known to this process, oldest first; all sessions when [sessionId] is null. */
+    fun list(sessionId: String? = null): List<BackgroundToolTask> {
+        prune()
+        return tasks.values
+            .filter { sessionId == null || it.sessionId == sessionId }
+            .sortedBy { it.startedAt }
+    }
+
+    /** Records a task snapshot forwarded by a worker process. */
+    fun upsert(task: BackgroundToolTask) {
+        val previous = tasks[task.id]
+        // A finished update must not be regressed by an older "running" one arriving late.
+        if (previous != null && previous.finishedAt != null && task.finishedAt == null) return
+        tasks[task.id] = task
+    }
+
+    private fun prune() {
+        val cutoff = System.currentTimeMillis() - KEEP_FINISHED_MS
+        tasks.values.removeIf { it.finishedAt != null && it.finishedAt < cutoff }
+    }
+
+    private fun isErrorOutput(toolName: String, output: String): Boolean =
+        output.startsWith("Tool '$toolName' execution error") ||
+            output.startsWith("Tool argument error for '$toolName'")
+
+    private fun summarizeArgs(args: Map<String, Any?>): String {
+        val direct = listOf("command", "cmd", "script", "scriptPath", "path")
+            .firstNotNullOfOrNull { key -> args[key]?.toString()?.takeIf { it.isNotBlank() } }
+        if (direct != null) return direct.take(120)
+        val parts = args.entries
+            .filter { it.value != null && it.value.toString().isNotBlank() }
+            .take(2)
+            .map { (key, value) -> "$key=${value.toString().take(60)}" }
+        return parts.joinToString("  ")
+    }
+
+    // ---- worker → server mirror -------------------------------------------
+
+    /**
+     * Tells the frontend's process about this task.
+     *
+     * Inside the server JVM the registry is the one the route reads, so nothing travels. A
+     * worker posts to `/api/agent/internal/background-tool` with the shared internal token,
+     * the same way it pushes stream chunks.
+     */
+    private fun publish(task: BackgroundToolTask) {
+        val port = StreamingChunkPusher.pushPort() ?: return
+        val body = try {
+            mapper.writeValueAsString(
+                mapOf(
+                    "id" to task.id,
+                    "sessionId" to task.sessionId,
+                    "toolName" to task.toolName,
+                    "argsSummary" to task.argsSummary,
+                    "startedAt" to task.startedAt,
+                    "status" to task.status,
+                    "finishedAt" to task.finishedAt,
+                    "durationMs" to task.durationMs,
+                    "resultSummary" to task.resultSummary,
+                    "error" to task.error,
+                )
+            )
+        } catch (e: Exception) {
+            logger.warn("background task could not be serialised: {}", e.message)
+            return
+        }
+        pusher.execute {
+            try {
+                val instance = System.getenv("AKIBA_MANUAL_AGENT_INSTANCE")
+                    ?.takeIf { it.isNotBlank() } ?: "akiba-instance"
+                val builder = HttpRequest.newBuilder()
+                    .uri(URI.create("http://127.0.0.1:$port/api/agent/internal/background-tool"))
+                    .header("Content-Type", "application/json")
+                    .header("X-Akiba-Instance", instance)
+                    .timeout(Duration.ofSeconds(3))
+                InternalToken.readOrNull()?.let { builder.header(InternalToken.HEADER, it) }
+                val response = http.send(
+                    builder.POST(HttpRequest.BodyPublishers.ofString(body)).build(),
+                    HttpResponse.BodyHandlers.discarding(),
+                )
+                if (response.statusCode() !in 200..299) {
+                    logger.warn("background-tool update rejected: HTTP {}", response.statusCode())
+                }
+            } catch (e: Exception) {
+                logger.warn("background-tool update failed: {}", e.message)
+            }
+        }
+    }
+}
