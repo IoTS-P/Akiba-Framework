@@ -20,12 +20,13 @@ import org.iotsplab.akiba.llm.tool.core.BackgroundToolTask
 import org.iotsplab.akiba.llm.tool.core.BackgroundTools
 import org.iotsplab.akiba.llm.tool.core.Tool
 import org.iotsplab.akiba.llm.tool.core.ToolRegistry
+import org.iotsplab.akiba.llm.tool.core.OUTPUT_FILE_ARG
+import org.iotsplab.akiba.llm.tool.core.ToolOutputFiles
 import org.iotsplab.akiba.llm.tool.core.ToolRunner
 
 private val strategyLog: org.apache.logging.log4j.Logger = LogManager.getLogger(AgentStrategy::class.java)
 
 /** Longest tool result copied into a background-completion mailbox message. */
-private const val MAX_BACKGROUND_RESULT_CHARS = 8000
 
 // ============================================================
 //  Agent Strategy — interface
@@ -300,6 +301,16 @@ class StrategyContext(
         // Write tool result to transcript
         transcript?.writeToolResult(toolCall.name, rawResult, durationMs)
 
+        // The output text goes to a file in the workspace; everything that reaches the
+        // database below (audit row, tool message, auto-memory) carries only that path.
+        val workspace = ToolOutputFiles.workspaceDirFor(sessionId)
+        val output = ToolOutputFiles.targetFor(
+            workspace,
+            toolCall.name,
+            toolCall.arguments[OUTPUT_FILE_ARG] as? String,
+        )
+        ToolOutputFiles.save(output, rawResult, workspace)
+
         val resultUuid = UUID.randomUUID().toString()
         val stored = ToolResultContext.prepareForStorage(rawResult)
 
@@ -329,13 +340,13 @@ class StrategyContext(
                     toolName = toolCall.name,
                     toolArgs = toolCall.argumentsJson,
                     resultUuid = resultUuid,
-                    resultSummary = rawResult.take(2000),
-                    resultContent = stored.content,
+                    resultSummary = output.display,
+                    resultContent = output.display,
                     resultOriginalBytes = stored.originalBytes,
                     resultStoredBytes = stored.storedBytes,
                     resultTruncated = stored.truncated,
                     resultSha256 = stored.sha256,
-                    storagePolicy = stored.storagePolicy,
+                    storagePolicy = "file",
                     success = !isError,
                     durationMs = durationMs
                 )
@@ -349,11 +360,7 @@ class StrategyContext(
 
         // Format the observation — only include result_uuid if the
         // result was successfully stored and can be retrieved later.
-        var result = ToolResultContext.formatCurrentResult(
-            rawResult,
-            if (resultStored) resultUuid else null,
-            stored
-        )
+        var result = ToolResultContext.formatCurrentResult(rawResult, stored, output.display)
         duplicateDetection?.toObservationPrefix(toolCall.name)?.let { prefix ->
             result = "$prefix\n\n$result"
         }
@@ -364,7 +371,7 @@ class StrategyContext(
             !rawResult.startsWith("Tool '${toolCall.name}' execution error")
         ) {
             memoryManager.remember(
-                content = "[${toolCall.name}] ${result.take(500)}",
+                content = "[${toolCall.name}] output saved to ${output.display}",
                 type = MemoryType.FINDING,
                 scope = MemoryScope.SESSION,
                 key = "tool:${toolCall.name}",
@@ -387,29 +394,34 @@ class StrategyContext(
             sessionId = sessionId ?: "",
             tool = tool,
             args = toolCall.arguments,
-        ) { finished, output -> notifyBackgroundResult(finished, output) }
+            workspaceDir = ToolOutputFiles.workspaceDirFor(sessionId),
+        ) { finished, _ -> notifyBackgroundResult(finished) }
         stats.toolCallsMade++
         val text = "Started '${toolCall.name}' in the background (task ${task.id.take(8)}). " +
             "It keeps running whether or not this turn ends; do not wait for it or repeat the call. " +
-            "Its result will arrive in this conversation as a message when it finishes."
+            "Its result will arrive in this conversation as a message when it finishes." +
+            (task.outputPath?.let { " Its output will be saved to $it." } ?: "")
         transcript?.writeToolResult(toolCall.name, text, 0L)
         return ToolResult(text, 0L, text)
     }
 
     /** Sends a finished background task's result to its session's mailbox. */
-    private fun notifyBackgroundResult(task: BackgroundToolTask, output: String) {
+    private fun notifyBackgroundResult(task: BackgroundToolTask) {
         val db = agentDbClient ?: return
         val owner = task.sessionId.takeIf { it.isNotBlank() } ?: return
         val seconds = "%.1f".format((task.durationMs ?: 0L) / 1000.0)
+        // The mail is a database row, so it carries the output path, not the output: the
+        // text is in the file and the agent reads it (or previews it via background_tasks).
         val body = buildString {
             appendLine("[background tool finished] ${task.toolName} (task ${task.id.take(8)}) — " +
                 "${task.status} in ${seconds}s")
-            appendLine()
-            appendLine("Result:")
-            appendLine(output.take(MAX_BACKGROUND_RESULT_CHARS))
-            if (output.length > MAX_BACKGROUND_RESULT_CHARS) {
-                appendLine()
-                appendLine("(truncated: ${output.length} characters in total)")
+            val path = task.outputPath
+            if (path != null) {
+                appendLine("Output saved to: $path")
+                appendLine("Read that file for the full output, or call background_tasks " +
+                    "with taskId=${task.id.take(8)} to preview its first lines.")
+            } else {
+                appendLine("(no output file was recorded for this task)")
             }
         }
         try {

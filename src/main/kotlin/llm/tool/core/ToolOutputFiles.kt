@@ -1,0 +1,151 @@
+package org.iotsplab.akiba.llm.tool.core
+
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.attribute.FileTime
+import java.time.Instant
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+import java.util.concurrent.ThreadLocalRandom
+import org.apache.logging.log4j.LogManager
+import org.iotsplab.akiba.managers.ConfigManager
+import org.iotsplab.akiba.managers.WorkspaceManager
+import org.iotsplab.akiba.managers.WorkspacePaths
+
+/**
+ * Where tool output lives.
+ *
+ * A tool call no longer writes its output into the database: the full text goes to a file in
+ * the conversation's workspace and the database keeps only the path. That keeps the tables
+ * small and makes cleanup a matter of deleting files.
+ */
+object ToolOutputFiles {
+
+    private val logger = LogManager.getLogger(ToolOutputFiles::class.java)
+
+    /** Directory under the workspace that holds the default output files. */
+    const val OUTPUT_DIR = "tool-outputs"
+
+    /** How many recent output files one agent keeps in [OUTPUT_DIR]; older ones are deleted. */
+    const val MAX_FILES = 50
+
+    /** Line a tool observation carries so the path survives into history and the database. */
+    const val OUTPUT_FILE_LINE = "output_file: "
+
+    private val NAME_STAMP = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")
+
+    private val OUTPUT_FILE_PATTERN = Regex("(?m)^output_file: (.+)$")
+
+    /** A resolved output destination: the file to write and the short path shown to the agent. */
+    data class Target(val file: Path, val display: String) {
+        /** True when the file sits in the managed default directory, so it counts toward the cap. */
+        val managed: Boolean get() = file.parent?.fileName?.toString() == OUTPUT_DIR
+    }
+
+    /**
+     * The workspace of the conversation with [sessionId].
+     *
+     * Same formula the agent module uses for its own `workspaceDir`, computed here because
+     * tool execution only carries the session id.
+     */
+    fun workspaceDirFor(sessionId: String?, workspaceDir: Path? = null): Path {
+        if (workspaceDir != null) return workspaceDir
+        val root = runCatching { ConfigManager.mainConf.workspaceRoot }
+            .getOrNull()?.takeIf { it.isNotBlank() }
+        val project = runCatching { WorkspaceManager.projectName }.getOrNull() ?: "default"
+        // Without a configured workspace (unit tests, a bare JVM) stay out of the user's home.
+        if (root == null) {
+            return Path.of(System.getProperty("java.io.tmpdir"), "akiba-tool-outputs")
+                .resolve(project).resolve("sessions").resolve(sessionId ?: "default")
+        }
+        return WorkspacePaths.sessionRoot(root, project, sessionId ?: "default")
+    }
+
+    /**
+     * Resolves where a call's output goes: the agent's `outputFile` argument when it gave one,
+     * otherwise [defaultFile] under the workspace.
+     */
+    fun targetFor(workspace: Path, toolName: String, requested: String?): Target {
+        val asked = requested?.trim()?.takeIf { it.isNotEmpty() }
+        if (asked != null) {
+            val path = runCatching {
+                val raw = Path.of(asked)
+                if (raw.isAbsolute) raw.normalize() else workspace.resolve(raw).normalize()
+            }.getOrNull()
+            if (path != null) return Target(path, displayOf(workspace, path))
+        }
+        val file = workspace.resolve(OUTPUT_DIR).resolve(defaultFileName(toolName))
+        return Target(file, "$OUTPUT_DIR/${file.fileName}")
+    }
+
+    /**
+     * Default file name: tool name, timestamp and four random hex digits.
+     *
+     * Short enough to read in a log line, specific enough that two calls in the same second
+     * (a parallel batch) never land on the same file.
+     */
+    fun defaultFileName(toolName: String, now: Instant = Instant.now()): String {
+        val safeTool = toolName.replace(Regex("[^A-Za-z0-9_-]"), "_").take(32).ifEmpty { "tool" }
+        val stamp = LocalDateTime.ofInstant(now, java.time.ZoneId.systemDefault()).format(NAME_STAMP)
+        val suffix = "%04x".format(ThreadLocalRandom.current().nextInt(0x10000))
+        return "$safeTool-$stamp-$suffix.log"
+    }
+
+    /** Writes [content] to [target] and prunes the managed directory afterwards. */
+    fun save(target: Target, content: String, workspace: Path) {
+        try {
+            target.file.parent?.let { Files.createDirectories(it) }
+            Files.writeString(target.file, content, StandardCharsets.UTF_8)
+        } catch (e: Exception) {
+            logger.warn("could not write tool output to {}: {}", target.file, e.message)
+        }
+        prune(workspace)
+    }
+
+    /** Deletes all but the [MAX_FILES] newest files in `<workspace>/tool-outputs`. */
+    fun prune(workspace: Path) {
+        val dir = workspace.resolve(OUTPUT_DIR)
+        if (!Files.isDirectory(dir)) return
+        try {
+            val files = Files.list(dir).use { stream ->
+                stream.filter { Files.isRegularFile(it) }.toList()
+            }
+            if (files.size <= MAX_FILES) return
+            val ordered = files.sortedWith(
+                compareByDescending<Path> { lastModified(it) }.thenByDescending { it.fileName.toString() }
+            )
+            ordered.drop(MAX_FILES).forEach { old ->
+                runCatching { Files.deleteIfExists(old) }
+            }
+        } catch (e: Exception) {
+            logger.warn("could not prune tool outputs in {}: {}", dir, e.message)
+        }
+    }
+
+    private fun lastModified(path: Path): FileTime =
+        runCatching { Files.getLastModifiedTime(path) }.getOrDefault(FileTime.fromMillis(0))
+
+    /** Path as the agent sees it: relative to the workspace when it lives inside it. */
+    fun displayOf(workspace: Path, file: Path): String = try {
+        val ws = workspace.toAbsolutePath().normalize()
+        val abs = file.toAbsolutePath().normalize()
+        if (abs.startsWith(ws)) ws.relativize(abs).toString().replace('\\', '/') else abs.toString()
+    } catch (_: Exception) {
+        file.toString()
+    }
+
+    /** The text the database keeps instead of the output itself: just where it was saved. */
+    fun referenceFor(display: String): String = "[tool output saved to $display]"
+
+    /**
+     * Pulls the saved-output path out of an observation, or null when the text did not come
+     * from a redirected call (synthetic observations, old history).
+     */
+    fun referenceFromObservation(observation: String): String? {
+        val match = OUTPUT_FILE_PATTERN.find(observation) ?: return null
+        val path = match.groupValues[1].trim()
+        if (path.isEmpty()) return null
+        return referenceFor(path)
+    }
+}

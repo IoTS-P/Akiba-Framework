@@ -5,6 +5,7 @@ import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.time.Duration
+import java.nio.file.Path
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -35,6 +36,8 @@ data class BackgroundToolTask(
     val durationMs: Long? = null,
     val resultSummary: String? = null,
     val error: String? = null,
+    /** Where the full output is saved (workspace-relative when inside the workspace). */
+    val outputPath: String? = null,
 ) {
     companion object {
         const val RUNNING = "running"
@@ -104,14 +107,20 @@ object BackgroundTools {
         sessionId: String,
         tool: Tool,
         args: Map<String, Any?>,
+        workspaceDir: Path? = null,
         onFinish: (BackgroundToolTask, String) -> Unit,
     ): BackgroundToolTask {
+        // Resolve the output file before the run starts, so `background_tasks` can already
+        // name it while the call is still working.
+        val workspace = ToolOutputFiles.workspaceDirFor(sessionId.ifBlank { null }, workspaceDir)
+        val target = ToolOutputFiles.targetFor(workspace, tool.name, args[OUTPUT_FILE_ARG] as? String)
         val task = BackgroundToolTask(
             id = UUID.randomUUID().toString(),
             sessionId = sessionId,
             toolName = tool.name,
-            argsSummary = summarizeArgs(args - BACKGROUND_ARG),
+            argsSummary = summarizeArgs(args - BACKGROUND_ARG - OUTPUT_FILE_ARG),
             startedAt = System.currentTimeMillis(),
+            outputPath = target.display,
         )
         tasks[task.id] = task
         streamed[task.id] = StringBuilder()
@@ -131,6 +140,7 @@ object BackgroundTools {
             } finally {
                 currentTask.remove()
             }
+            ToolOutputFiles.save(target, output, workspace)
             val finished = task.copy(
                 status = if (failed) BackgroundToolTask.FAILED else BackgroundToolTask.DONE,
                 finishedAt = System.currentTimeMillis(),

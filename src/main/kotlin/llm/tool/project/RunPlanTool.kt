@@ -131,11 +131,11 @@ fun RunPlanTool(parent: AgentModule): Tool = Tool(
     if (!launcher.isFile) {
         return@Tool "Error: cannot find the plan runner (${launcher.path})"
     }
-    val configArg = mainConfigArgument()
-        ?: return@Tool "Error: this process does not know its main configuration file, so a plan cannot be launched."
+    val configFile = writeChildConfig()
+        ?: return@Tool "Error: this process has no loaded main configuration, so a plan cannot be launched."
     val password = databasePassword()
 
-    val command = mutableListOf(launcher.absolutePath, "-c", configArg)
+    val command = mutableListOf(launcher.absolutePath, "-c", configFile.absolutePath)
     if (password != null) command += listOf("--db-password", password)
     command += listOf("-p", scriptPath.toString())
 
@@ -149,6 +149,7 @@ fun RunPlanTool(parent: AgentModule): Tool = Tool(
         }
         builder.start()
     } catch (e: Exception) {
+        runCatching { Files.deleteIfExists(configFile.toPath()) }
         return@Tool "Error: could not start the plan runner: ${e.message}"
     }
 
@@ -204,6 +205,7 @@ fun RunPlanTool(parent: AgentModule): Tool = Tool(
         Thread.currentThread().interrupt()
     }
     reader.join(2000)
+    runCatching { Files.deleteIfExists(configFile.toPath()) }
     val exit = if (interrupted) -1 else runCatching { process.exitValue() }.getOrDefault(-1)
 
     val output = synchronized(captured) { captured.toString() }
@@ -247,13 +249,38 @@ private fun frameworkHome(): File {
     }
 }
 
-/** Same `-c` value this JVM was started with, reconstructed from the loaded config. */
-private fun mainConfigArgument(): String? = try {
-    val file = ConfigManager.mainConfigFile.absolutePath
-    val path = ConfigManager.mainConfigJsonPath
-    if (path.isBlank() || path == ".") file else "$file@$path"
+/**
+ * Writes a config file for the child JVM from the configuration loaded in this process.
+ *
+ * The server deletes a worker's `-c` file once the turn ends, so replaying the path this JVM
+ * was started with fails on every later turn ("not found or is not a file"). The loaded
+ * config is still in memory, so a stripped copy is written for the child: no model keys and
+ * no task list, only what a plan needs (workspace, project root, instance, SQL source).
+ */
+private fun writeChildConfig(): File? = try {
+    if (!ConfigManager.isConfigInitialized) {
+        null
+    } else {
+        val stripped = ConfigManager.config.copy(
+            llm = null,
+            tasks = emptyList(),
+            globalPreTasks = emptyList(),
+        )
+        val file = Files.createTempFile("akiba-plan-config-", ".json")
+        runCatching {
+            Files.setPosixFilePermissions(
+                file,
+                java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"),
+            )
+        }
+        Files.writeString(
+            file,
+            org.iotsplab.akiba.utils.AkibaJson.mapper.writeValueAsString(stripped),
+        )
+        file.toFile()
+    }
 } catch (e: Exception) {
-    log.warn("run_plan: cannot read the main configuration path: {}", e.message)
+    log.warn("run_plan: cannot write the child configuration: {}", e.message)
     null
 }
 

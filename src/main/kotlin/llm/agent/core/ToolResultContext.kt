@@ -3,6 +3,7 @@ package org.iotsplab.akiba.llm.agent.core
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import org.iotsplab.akiba.llm.memory.AgentChatMessage
+import org.iotsplab.akiba.llm.tool.core.ToolOutputFiles
 
 object ToolResultContext {
     const val CURRENT_CONTEXT_MAX_BYTES = 8_000
@@ -48,10 +49,10 @@ object ToolResultContext {
         )
     }
 
-    fun formatCurrentResult(raw: String, resultUuid: String?, stored: StoredResult): String =
+    fun formatCurrentResult(raw: String, stored: StoredResult, outputPath: String? = null): String =
         formatResultForContext(
             raw = raw,
-            resultUuid = resultUuid,
+            outputPath = outputPath,
             stored = stored,
             maxBytes = CURRENT_CONTEXT_MAX_BYTES,
             preferredHeadBytes = CURRENT_HEAD_BYTES,
@@ -66,12 +67,12 @@ object ToolResultContext {
             if (message.role != "tool" || index in keep || byteSize(message.content) <= HISTORICAL_CONTEXT_MAX_BYTES) {
                 message
             } else {
-                val uuid = extractResultUuid(message.content)
+                val outputPath = extractOutputFile(message.content)
                 val prefix = buildString {
                     append("[Historical tool result compacted for context")
-                    if (uuid != null) append("; result_uuid=$uuid")
+                    if (outputPath != null) append("; output_file=$outputPath")
                     appendLine("]")
-                    if (uuid != null) appendLine("To inspect stored result, call read_history_tool_call with uuid=$uuid.")
+                    if (outputPath != null) appendLine("The full output is in $outputPath — read it with read_file.")
                 }
                 val outcome = boundedHeadTail(
                     text = message.content,
@@ -87,7 +88,7 @@ object ToolResultContext {
 
     private fun formatResultForContext(
         raw: String,
-        resultUuid: String?,
+        outputPath: String?,
         stored: StoredResult,
         maxBytes: Int,
         preferredHeadBytes: Int,
@@ -110,21 +111,21 @@ object ToolResultContext {
                 appendLine("⚠️ TRUNCATED: The tool itself truncated this result before returning.")
                 appendLine("  original_bytes=${stored.originalBytes}, stored_bytes=${stored.storedBytes}")
                 appendLine("  The content below may be incomplete. Do NOT assume it is the full output.")
-                if (resultUuid != null) {
-                    appendLine("  To retrieve the stored (possibly larger) snapshot, call read_history_tool_call with uuid=$resultUuid.")
+                if (outputPath != null) {
+                    appendLine("  The saved output file has the same text.")
                 }
                 appendLine()
             }
             appendLine("[Tool result ${if (historical) "historical" else "context"} view]")
-            if (resultUuid != null) {
-                appendLine("result_uuid: $resultUuid")
+            if (outputPath != null) {
+                appendLine("${ToolOutputFiles.OUTPUT_FILE_LINE}$outputPath")
             }
             appendLine("original_bytes: ${stored.originalBytes}")
             appendLine("stored_bytes: ${stored.storedBytes}")
             appendLine("storage_policy: ${stored.storagePolicy}")
             appendLine("sha256: ${stored.sha256}")
-            if (resultUuid != null) {
-                appendLine("To inspect stored result, call read_history_tool_call with uuid=$resultUuid.")
+            if (outputPath != null) {
+                appendLine("The full output is saved in that file — read it with read_file when you need more than this view.")
             }
         }
         val outcome = boundedHeadTail(raw, maxBytes, preferredHeadBytes, preferredTailBytes, header)
@@ -190,8 +191,9 @@ object ToolResultContext {
         return digest.joinToString("") { "%02x".format(it) }
     }
 
-    private fun extractResultUuid(text: String): String? =
-        Regex("result_uuid[:=]\\s*([0-9a-fA-F-]{36})").find(text)?.groupValues?.getOrNull(1)
+    private fun extractOutputFile(text: String): String? =
+        Regex("(?m)^" + Regex.escape(ToolOutputFiles.OUTPUT_FILE_LINE) + "(.+)$")
+            .find(text)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
 
     private fun takeUtf8Prefix(text: String, maxBytes: Int): String {
         if (maxBytes <= 0) return ""

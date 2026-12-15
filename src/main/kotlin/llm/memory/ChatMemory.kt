@@ -4,6 +4,7 @@ import org.apache.logging.log4j.LogManager
 import org.iotsplab.akiba.data.database.AgentDatabaseClient
 import org.iotsplab.akiba.llm.agent.core.LLM_PROGRESS_PREFIX
 import org.iotsplab.akiba.llm.agent.core.LLM_RETRY_STATUS_PREFIX
+import org.iotsplab.akiba.llm.tool.core.ToolOutputFiles
 
 // ============================================================
 //  ChatMemory — interface
@@ -276,7 +277,9 @@ class PersistentChatMemory(
         // Persist to database
         val assigned: List<Int> = try {
             val data = if (role == "tool") {
-                AgentDatabaseClient.MessageData(role = role, content = content, toolResult = content)
+                // Tool output is kept in a workspace file; the row stores only its path.
+                val stored = ToolOutputFiles.referenceFromObservation(content) ?: content
+                AgentDatabaseClient.MessageData(role = role, content = stored, toolResult = stored)
             } else {
                 AgentDatabaseClient.MessageData(role = role, content = content)
             }
@@ -303,15 +306,16 @@ class PersistentChatMemory(
         // For tool messages, persist full metadata
         val assigned: List<Int> = try {
             if (message.role == "tool") {
+                val stored = ToolOutputFiles.referenceFromObservation(message.content) ?: message.content
                 agentDbClient.appendMessages(
                     sessionId,
                     listOf(
                         AgentDatabaseClient.MessageData(
                             role = "tool",
-                            content = message.content,
+                            content = stored,
                             toolCallId = message.toolCallId,
                             toolName = message.toolName,
-                            toolResult = message.content
+                            toolResult = stored
                         )
                     )
                 )
@@ -351,16 +355,19 @@ class PersistentChatMemory(
         result: String?
     ) {
         val assigned: List<Int> = try {
+            // The buffer keeps the whole observation for the model; the database row keeps
+            // only the path of the file the output was saved to.
+            val stored = result?.let { ToolOutputFiles.referenceFromObservation(it) ?: it }
             agentDbClient.appendMessages(
                 sessionId,
                 listOf(
                     AgentDatabaseClient.MessageData(
                         role = "tool",
-                        content = result,
+                        content = stored,
                         toolCallId = toolCallId,
                         toolName = toolName,
                         toolCallArgs = args,
-                        toolResult = result
+                        toolResult = stored
                     )
                 )
             )

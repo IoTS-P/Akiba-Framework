@@ -18,6 +18,9 @@ import org.iotsplab.akiba.utils.AkibaJson
 /** Name of the runtime-provided argument every tool accepts to run behind the turn. */
 const val BACKGROUND_ARG: String = "background"
 
+/** Name of the runtime-provided argument every tool accepts to choose where its output goes. */
+const val OUTPUT_FILE_ARG: String = "outputFile"
+
 /**
  * Describes a single parameter accepted by a [Tool].
  */
@@ -109,8 +112,21 @@ class Tool(
         required = false,
     )
 
-    /** [parameters] plus the runtime-provided background switch. */
-    val allParameters: List<ToolParameter> = parameters + backgroundParameter
+    /**
+     * Where the call's output is saved. Also the runtime's: the tool itself never sees it,
+     * the result carries the chosen path and the database stores that path instead of the text.
+     */
+    val outputFileParameter: ToolParameter = ToolParameter(
+        name = OUTPUT_FILE_ARG,
+        type = "string",
+        description = "File to write this tool's output to (workspace-relative, or absolute). " +
+            "Omitted: tool-outputs/<tool>-<timestamp>-<id>.log in the workspace. The result " +
+            "shows the path; only that path is kept in the conversation database.",
+        required = false,
+    )
+
+    /** [parameters] plus the runtime-provided background switch and output file. */
+    val allParameters: List<ToolParameter> = parameters + backgroundParameter + outputFileParameter
 
     /** True when this call asked to run in the background. */
     fun backgroundRequested(args: Map<String, Any?>): Boolean = when (val value = args[BACKGROUND_ARG]) {
@@ -224,8 +240,9 @@ class Tool(
     fun safeExecute(args: Map<String, Any?>): String {
         validateArguments(args)?.let { return it }
         return try {
-            // The switch is the runtime's; a tool never asked for it and should not see it.
-            execute(args - BACKGROUND_ARG)
+            // The switch and the output path are the runtime's; a tool never asked for them
+            // and should not see them.
+            execute(args - BACKGROUND_ARG - OUTPUT_FILE_ARG)
         } catch (e: Exception) {
             "Tool '$name' execution error: ${e.message}"
         }
