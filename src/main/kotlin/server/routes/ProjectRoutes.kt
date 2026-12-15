@@ -629,6 +629,9 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
 
             WorkspaceManager.releaseActiveProject()
 
+            // Folder traversal returns programs in whatever order the project data holds
+            // them; the picker reads like a file list instead: by name, digits as numbers.
+            programs.sortWith(compareBy(PROGRAM_NAME_ORDER) { it["name"]?.toString() ?: "" })
             call.respond(mapOf("programs" to programs))
         } catch (e: Exception) {
             logger.error("[programs] failed to list programs in '$projectName': ${e.message}", e)
@@ -1559,6 +1562,40 @@ private fun collectExportFiles(root: Path, current: Path, zip: ZipOutputStream) 
 }
 
 /** Recursively collect all domain files under a folder (for the programs listing endpoint). */
+/**
+ * File-name order for the program picker: digit runs compare as numbers (2 before 10) and
+ * text compares case-insensitively.
+ */
+private val PROGRAM_NAME_ORDER = Comparator<String> { a, b -> naturalNameCompare(a, b) }
+
+internal fun naturalNameCompare(a: String, b: String): Int {
+    var i = 0
+    var j = 0
+    while (i < a.length && j < b.length) {
+        val ca = a[i]
+        val cb = b[j]
+        if (ca.isDigit() && cb.isDigit()) {
+            var endA = i
+            while (endA < a.length && a[endA].isDigit()) endA++
+            var endB = j
+            while (endB < b.length && b[endB].isDigit()) endB++
+            val numA = a.substring(i, endA).trimStart('0')
+            val numB = b.substring(j, endB).trimStart('0')
+            if (numA.length != numB.length) return numA.length - numB.length
+            val cmp = numA.compareTo(numB)
+            if (cmp != 0) return cmp
+            i = endA
+            j = endB
+        } else {
+            val cmp = ca.lowercaseChar().compareTo(cb.lowercaseChar())
+            if (cmp != 0) return cmp
+            i++
+            j++
+        }
+    }
+    return (a.length - i) - (b.length - j)
+}
+
 private fun collectDomainFilesForListing(folder: DomainFolder): List<DomainFile> {
     val out = mutableListOf<DomainFile>()
     out += folder.files.toList()
