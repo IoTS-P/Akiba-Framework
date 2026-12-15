@@ -257,11 +257,19 @@ class CliPlanRuntime(
     private fun runOn(project: ghidra.base.project.GhidraProject, handle: ProgramHandle, spec: ModuleSpec): ModuleRun {
         val path = handle.path ?: handle.name
         val folder = path.substringBeforeLast('/', "")
-        val program = project.openProgram(
-            if (folder.isEmpty()) "/" else "/$folder",
-            path.substringAfterLast('/'),
-            !spec.writable,
-        ) ?: throw PlanException("Program '${handle.name}' could not be opened in '${handle.project}'")
+        val started = System.currentTimeMillis()
+        // One program that cannot be opened or makes the module throw is a result for that
+        // program, not the end of the batch: the other nineteen thousand still run.
+        val program = try {
+            project.openProgram(
+                if (folder.isEmpty()) "/" else "/$folder",
+                path.substringAfterLast('/'),
+                !spec.writable,
+            )
+        } catch (e: Throwable) {
+            return failedRun(handle, System.currentTimeMillis() - started, e)
+        } ?: return failedRun(handle, System.currentTimeMillis() - started,
+            PlanException("Program '${handle.name}' could not be opened in '${handle.project}'"))
         try {
             val module = instantiate(spec, program)
             val started = System.currentTimeMillis()
@@ -286,12 +294,25 @@ class CliPlanRuntime(
             )
             // A module that changes the program only keeps its changes once saved, and a
             // run that failed or timed out may have stopped halfway through its edits.
-            if (spec.writable && run.isSuccess) project.save(program)
+            // An unchanged program is not saved: re-running a pass over a project is normal,
+            // and rewriting every program it already handled is the expensive half.
+            if (spec.writable && run.isSuccess && program.isChanged()) project.save(program)
             return run
+        } catch (e: Throwable) {
+            return failedRun(handle, System.currentTimeMillis() - started, e)
         } finally {
             runCatching { project.close(program) }
         }
     }
+
+    private fun failedRun(handle: ProgramHandle, durationMs: Long, e: Throwable): ModuleRun = ModuleRun(
+        result = mapOf("error" to (e.message ?: e.javaClass.simpleName)),
+        status = AkibaModule.FAILED,
+        statusName = "FAILED",
+        durationMs = durationMs,
+        programId = handle.id,
+        binaryId = handle.binaryId,
+    )
 
     /**
      * Builds a module the way its jar declares it. The five-argument shape is what every

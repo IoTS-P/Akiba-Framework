@@ -181,7 +181,17 @@ object ProjectPrograms {
                         require(target.getFile(item.name) == null && target.getFolder(item.name) == null) {
                             "'${item.name}' already exists in ${target.pathname}"
                         }
-                        val outcome = importInto(project, projectName, target, item)
+                        val outcome = try {
+                            importInto(project, projectName, target, item)
+                        } catch (e: Throwable) {
+                            // Last resort for the corpus: a damaged ELF or a format Ghidra has
+                            // no loader for is still bytes worth having. Read it as raw data.
+                            if (item.format == RAW_FORMAT) throw e
+                            logger.warn("Import of '{}' failed ({}); retrying as raw data",
+                                item.source.fileName, e.message)
+                            importInto(project, projectName, target, item.copy(
+                                languageId = RAW_LANGUAGE, compilerSpecId = null, format = RAW_FORMAT))
+                        }
                         present++
                         if (item.binaryId != null) linked += path to item.binaryId
                         if (outcome.arch == null) {
@@ -200,6 +210,9 @@ object ProjectPrograms {
         if (linked.isNotEmpty()) ProjectIndex.setBinaryIds(projectName, projectDirectory, linked)
         return present
     }
+
+    private const val RAW_FORMAT = "Raw Binary"
+    private const val RAW_LANGUAGE = "DATA:LE:64:default"
 
     /** The body of one import; shared by [importProgram] and [importMany]. */
     private fun importInto(
