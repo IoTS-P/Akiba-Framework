@@ -89,6 +89,38 @@ class ToolOutputFilesTest {
     }
 
     @Test
+    fun `oversized output keeps the first 300 KiB and the last 700 KiB of the file`() {
+        val ws = Files.createTempDirectory("tool-output-large")
+        val target = ToolOutputFiles.targetFor(ws, "run_script", null)
+        val raw = "A".repeat(ToolOutputFiles.FILE_HEAD_BYTES) +
+            "B".repeat(400_000) +
+            "C".repeat(ToolOutputFiles.FILE_TAIL_BYTES)
+        val saved = ToolOutputFiles.save(target, raw, ws)
+        assertTrue(saved.truncated)
+        val text = Files.readString(target.file)
+        assertTrue(text.startsWith("AAA"), "head kept")
+        assertTrue(text.endsWith("CCC"), "tail kept")
+        assertFalse(text.contains("BBBBBB"), "middle dropped")
+        assertTrue(text.contains("output truncated for file"), "marker present")
+        assertEquals("file_head_tail_1000kb", ToolResultContext.prepareForStorage(raw, saved).storagePolicy)
+    }
+
+    @Test
+    fun `long output shown to the model is first 2000 and last 6000 characters`() {
+        val raw = "H".repeat(2000) + "M".repeat(2000) + "T".repeat(6000)
+        val observation = ToolResultContext.formatCurrentResult(
+            raw,
+            ToolResultContext.prepareForStorage(raw),
+            "tool-outputs/demo.log",
+        )
+        assertTrue(observation.contains("first 2000 and the last 6000"))
+        assertTrue(observation.contains("H".repeat(2000)))
+        assertTrue(observation.contains("T".repeat(6000)))
+        assertFalse(observation.contains("M".repeat(100)))
+        assertTrue(observation.contains("read it with read_file"))
+    }
+
+    @Test
     fun `background preview stops at 10 lines or 1024 bytes whichever is shorter`() {
         val twenty = (1..20).joinToString("\n") { "line $it" }
         val byLines = previewOutput(twenty)

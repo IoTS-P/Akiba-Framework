@@ -5,60 +5,96 @@ import java.security.MessageDigest
 import org.iotsplab.akiba.llm.memory.AgentChatMessage
 import org.iotsplab.akiba.llm.tool.core.ToolOutputFiles
 
+/**
+ * Shapes a tool's output for the model.
+ *
+ * The full text lives in a workspace file; the model gets 8 000 characters at most. Longer
+ * outputs are shown as their first 2 000 and last 6 000 characters, with a marker saying where
+ * the file is — the middle is still in the file unless the file itself was trimmed.
+ */
 object ToolResultContext {
-    const val CURRENT_CONTEXT_MAX_BYTES = 8_000
-    const val CURRENT_HEAD_BYTES = 7_000
-    const val CURRENT_TAIL_BYTES = 1_000
+    /** Characters of tool output one observation shows. */
+    const val CONTEXT_MAX_CHARS = 8_000
+
+    /** First characters shown when the output is longer than [CONTEXT_MAX_CHARS]. */
+    const val CONTEXT_HEAD_CHARS = 2_000
+
+    /** Last characters shown when the output is longer than [CONTEXT_MAX_CHARS]. */
+    const val CONTEXT_TAIL_CHARS = 6_000
+
     const val HISTORICAL_CONTEXT_MAX_BYTES = 2_000
     const val HISTORICAL_HEAD_BYTES = 1_600
     const val HISTORICAL_TAIL_BYTES = 400
-    const val STORED_MAX_BYTES = 100 * 1024
-    const val STORED_HEAD_BYTES = 70 * 1024
-    const val STORED_TAIL_BYTES = 30 * 1024
     const val RECENT_FULL_TOOL_RESULTS = 5
 
+    /**
+     * What the output file holds. The database keeps only the file path plus these numbers
+     * (and the hash, which duplicate detection compares).
+     */
     data class StoredResult(
-        val content: String,
         val originalBytes: Int,
         val storedBytes: Int,
         val truncated: Boolean,
         val sha256: String,
-        val storagePolicy: String
+        val storagePolicy: String,
     )
 
-    fun prepareForStorage(raw: String): StoredResult {
+    /** Builds the metadata of a call's output; [saved] is what writing the file reported. */
+    fun prepareForStorage(raw: String, saved: ToolOutputFiles.Saved? = null): StoredResult {
         val originalBytes = byteSize(raw)
-        val sha256 = sha256Hex(raw)
-        if (originalBytes <= STORED_MAX_BYTES) {
-            return StoredResult(raw, originalBytes, originalBytes, truncated = false, sha256 = sha256, storagePolicy = "full")
-        }
-
-        val marker = "\n... [stored result truncated: original_bytes=$originalBytes, kept head/tail snapshot] ...\n"
-        val markerBytes = byteSize(marker)
-        val contentBudget = (STORED_MAX_BYTES - markerBytes).coerceAtLeast(0)
-        val headBudget = minOf(STORED_HEAD_BYTES, (contentBudget * 0.7).toInt())
-        val tailBudget = (contentBudget - headBudget).coerceAtLeast(0)
-        val stored = takeUtf8Prefix(raw, headBudget) + marker + takeUtf8Suffix(raw, tailBudget)
         return StoredResult(
-            content = stored,
             originalBytes = originalBytes,
-            storedBytes = byteSize(stored),
-            truncated = true,
-            sha256 = sha256,
-            storagePolicy = "head_tail_100kb"
+            storedBytes = saved?.writtenBytes ?: originalBytes,
+            truncated = saved?.truncated ?: false,
+            sha256 = sha256Hex(raw),
+            storagePolicy = if (saved?.truncated == true) "file_head_tail_1000kb" else "file",
         )
     }
 
-    fun formatCurrentResult(raw: String, stored: StoredResult, outputPath: String? = null): String =
-        formatResultForContext(
-            raw = raw,
-            outputPath = outputPath,
-            stored = stored,
-            maxBytes = CURRENT_CONTEXT_MAX_BYTES,
-            preferredHeadBytes = CURRENT_HEAD_BYTES,
-            preferredTailBytes = CURRENT_TAIL_BYTES,
-            historical = false
-        )
+    fun formatCurrentResult(raw: String, stored: StoredResult, outputPath: String? = null): String {
+        val header = buildString {
+            if (stored.truncated) {
+                appendLine("⚠️ TRUNCATED: The output (${stored.originalBytes} bytes) is too large for its output file.")
+                appendLine(
+                    "  The file keeps the first ${ToolOutputFiles.FILE_HEAD_BYTES / 1024} KiB and the last " +
+                        "${ToolOutputFiles.FILE_TAIL_BYTES / 1024} KiB (${stored.storedBytes} bytes)."
+                )
+                appendLine("  The middle of the output was dropped; do NOT assume it was empty.")
+                appendLine()
+            }
+            appendLine("[Tool result context view]")
+            if (outputPath != null) {
+                appendLine("${ToolOutputFiles.OUTPUT_FILE_LINE}$outputPath")
+            }
+            appendLine("original_bytes: ${stored.originalBytes}")
+            appendLine("stored_bytes: ${stored.storedBytes}")
+            appendLine("storage_policy: ${stored.storagePolicy}")
+            appendLine("sha256: ${stored.sha256}")
+            if (outputPath != null) {
+                appendLine("The full output is saved in that file — read it with read_file when you need more than this view.")
+            }
+        }
+        val body = if (raw.length <= CONTEXT_MAX_CHARS) {
+            raw
+        } else {
+            buildString {
+                append(raw.take(CONTEXT_HEAD_CHARS))
+                appendLine()
+                append(
+                    "⚠️ TRUNCATED for context: total ${raw.length} characters; only the first " +
+                        "$CONTEXT_HEAD_CHARS and the last $CONTEXT_TAIL_CHARS are shown. "
+                )
+                if (outputPath != null) {
+                    append("More is in $outputPath — read it with read_file.")
+                } else {
+                    append("The rest was omitted.")
+                }
+                appendLine()
+                append(raw.takeLast(CONTEXT_TAIL_CHARS))
+            }
+        }
+        return header + body
+    }
 
     fun compactHistoricalToolMessages(messages: List<AgentChatMessage>, keepRecentToolResults: Int = RECENT_FULL_TOOL_RESULTS): List<AgentChatMessage> {
         val toolIndexes = messages.indices.filter { messages[it].role == "tool" }
@@ -84,55 +120,6 @@ object ToolResultContext {
                 message.copy(content = outcome.result)
             }
         }
-    }
-
-    private fun formatResultForContext(
-        raw: String,
-        outputPath: String?,
-        stored: StoredResult,
-        maxBytes: Int,
-        preferredHeadBytes: Int,
-        preferredTailBytes: Int,
-        historical: Boolean
-    ): String {
-        // ── Unified truncation warning ──────────────────────────────────
-        // Whether the tool itself truncated the result (stored.truncated)
-        // or the context-view budget will truncate it below, the LLM sees
-        // the SAME prominent marker.  This is the single chokepoint that
-        // makes "⚠️ TRUNCATED" appear for EVERY tool and EVERY script
-        // without each one having to implement it individually.
-        //
-        // The warning is placed at the VERY TOP of the header so the LLM
-        // cannot miss it (earlier per-tool implementations buried it as a
-        // JSON field that the model frequently ignored).
-        val toolSelfTruncated = stored.truncated
-        val header = buildString {
-            if (toolSelfTruncated) {
-                appendLine("⚠️ TRUNCATED: The tool itself truncated this result before returning.")
-                appendLine("  original_bytes=${stored.originalBytes}, stored_bytes=${stored.storedBytes}")
-                appendLine("  The content below may be incomplete. Do NOT assume it is the full output.")
-                if (outputPath != null) {
-                    appendLine("  The saved output file has the same text.")
-                }
-                appendLine()
-            }
-            appendLine("[Tool result ${if (historical) "historical" else "context"} view]")
-            if (outputPath != null) {
-                appendLine("${ToolOutputFiles.OUTPUT_FILE_LINE}$outputPath")
-            }
-            appendLine("original_bytes: ${stored.originalBytes}")
-            appendLine("stored_bytes: ${stored.storedBytes}")
-            appendLine("storage_policy: ${stored.storagePolicy}")
-            appendLine("sha256: ${stored.sha256}")
-            if (outputPath != null) {
-                appendLine("The full output is saved in that file — read it with read_file when you need more than this view.")
-            }
-        }
-        val outcome = boundedHeadTail(raw, maxBytes, preferredHeadBytes, preferredTailBytes, header)
-        // If boundedHeadTail had to cut the text further (context budget),
-        // the marker it inserts already carries the ⚠️ TRUNCATED wording
-        // (see boundedHeadTail).  No extra work needed here.
-        return outcome.result
     }
 
     /**

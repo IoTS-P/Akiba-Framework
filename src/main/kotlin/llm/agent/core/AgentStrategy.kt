@@ -309,10 +309,10 @@ class StrategyContext(
             toolCall.name,
             toolCall.arguments[OUTPUT_FILE_ARG] as? String,
         )
-        ToolOutputFiles.save(output, rawResult, workspace)
+        val saved = ToolOutputFiles.save(output, rawResult, workspace)
 
         val resultUuid = UUID.randomUUID().toString()
-        val stored = ToolResultContext.prepareForStorage(rawResult)
+        val stored = ToolResultContext.prepareForStorage(rawResult, saved)
 
         val isError = rawResult.startsWith("Tool '${toolCall.name}' execution error")
         val duplicateDetection = toolResultDuplicateDetector?.inspect(
@@ -346,7 +346,7 @@ class StrategyContext(
                     resultStoredBytes = stored.storedBytes,
                     resultTruncated = stored.truncated,
                     resultSha256 = stored.sha256,
-                    storagePolicy = "file",
+                    storagePolicy = stored.storagePolicy,
                     success = !isError,
                     durationMs = durationMs
                 )

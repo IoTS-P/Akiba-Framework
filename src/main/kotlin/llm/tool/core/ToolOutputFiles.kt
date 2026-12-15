@@ -30,6 +30,18 @@ object ToolOutputFiles {
     /** How many recent output files one agent keeps in [OUTPUT_DIR]; older ones are deleted. */
     const val MAX_FILES = 50
 
+    /** Bytes of the head of a too-long output that the file keeps. */
+    const val FILE_HEAD_BYTES = 300 * 1024
+
+    /** Bytes of the tail of a too-long output that the file keeps. */
+    const val FILE_TAIL_BYTES = 700 * 1024
+
+    /** Outputs up to this size are written whole; larger ones keep [FILE_HEAD_BYTES] + [FILE_TAIL_BYTES]. */
+    const val FILE_MAX_BYTES = FILE_HEAD_BYTES + FILE_TAIL_BYTES
+
+    /** What writing a tool output left on disk. */
+    data class Saved(val writtenBytes: Int, val truncated: Boolean)
+
     /** Line a tool observation carries so the path survives into history and the database. */
     const val OUTPUT_FILE_LINE = "output_file: "
 
@@ -92,15 +104,70 @@ object ToolOutputFiles {
         return "$safeTool-$stamp-$suffix.log"
     }
 
-    /** Writes [content] to [target] and prunes the managed directory afterwards. */
-    fun save(target: Target, content: String, workspace: Path) {
-        try {
+    /**
+     * Writes [content] to [target] and prunes the managed directory afterwards.
+     *
+     * An output larger than [FILE_MAX_BYTES] is not downloaded whole: the file keeps the first
+     * [FILE_HEAD_BYTES] and the last [FILE_TAIL_BYTES] with a marker between them, so a runaway
+     * printer cannot fill the disk. The returned [Saved] says how much was written and whether
+     * the middle was dropped.
+     */
+    fun save(target: Target, content: String, workspace: Path): Saved {
+        val saved = try {
             target.file.parent?.let { Files.createDirectories(it) }
-            Files.writeString(target.file, content, StandardCharsets.UTF_8)
+            val bytes = content.toByteArray(StandardCharsets.UTF_8)
+            if (bytes.size <= FILE_MAX_BYTES) {
+                Files.write(target.file, bytes)
+                Saved(bytes.size, truncated = false)
+            } else {
+                val marker = "\n... [output truncated for file: original_bytes=${bytes.size}; " +
+                    "kept first ${FILE_HEAD_BYTES / 1024} KiB and last ${FILE_TAIL_BYTES / 1024} KiB] ...\n"
+                val head = takeUtf8Prefix(content, FILE_HEAD_BYTES)
+                val tail = takeUtf8Suffix(content, FILE_TAIL_BYTES)
+                val text = head + marker + tail
+                Files.writeString(target.file, text, StandardCharsets.UTF_8)
+                Saved(text.toByteArray(StandardCharsets.UTF_8).size, truncated = true)
+            }
         } catch (e: Exception) {
             logger.warn("could not write tool output to {}: {}", target.file, e.message)
+            Saved(content.toByteArray(StandardCharsets.UTF_8).size, truncated = false)
         }
         prune(workspace)
+        return saved
+    }
+
+    private fun takeUtf8Prefix(text: String, maxBytes: Int): String {
+        if (maxBytes <= 0) return ""
+        val out = StringBuilder()
+        var used = 0
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            val piece = String(Character.toChars(cp))
+            val size = piece.toByteArray(StandardCharsets.UTF_8).size
+            if (used + size > maxBytes) break
+            out.append(piece)
+            used += size
+            i += Character.charCount(cp)
+        }
+        return out.toString()
+    }
+
+    private fun takeUtf8Suffix(text: String, maxBytes: Int): String {
+        if (maxBytes <= 0) return ""
+        val parts = ArrayDeque<String>()
+        var used = 0
+        var i = text.length
+        while (i > 0) {
+            val cp = text.codePointBefore(i)
+            val piece = String(Character.toChars(cp))
+            val size = piece.toByteArray(StandardCharsets.UTF_8).size
+            if (used + size > maxBytes) break
+            parts.addFirst(piece)
+            used += size
+            i -= Character.charCount(cp)
+        }
+        return parts.joinToString("")
     }
 
     /** Deletes all but the [MAX_FILES] newest files in `<workspace>/tool-outputs`. */
