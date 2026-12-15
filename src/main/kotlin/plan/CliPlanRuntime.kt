@@ -54,7 +54,10 @@ class CliPlanRuntime(
 
     private fun open(name: String, createIfMissing: Boolean) {
         WorkspaceManager.initializeGhidra()
-        WorkspaceManager.openOrCreateInteractiveProject(name, createIfMissing, projectsRoot)
+        // The manager's flag is `createNew`, and true *refuses* a project that is already
+        // on disk. Plans want the other branch in every case — open it when it is there,
+        // create it when it is not — and the existence checks above decide the rest.
+        WorkspaceManager.openOrCreateInteractiveProject(name, false, projectsRoot)
         // Nothing else in a plan needs the handle, and holding it blocks the browser.
         WorkspaceManager.releaseActiveProject()
     }
@@ -305,14 +308,20 @@ class CliPlanRuntime(
         }
     }
 
-    private fun failedRun(handle: ProgramHandle, durationMs: Long, e: Throwable): ModuleRun = ModuleRun(
-        result = mapOf("error" to (e.message ?: e.javaClass.simpleName)),
-        status = AkibaModule.FAILED,
-        statusName = "FAILED",
-        durationMs = durationMs,
-        programId = handle.id,
-        binaryId = handle.binaryId,
-    )
+    private val log = org.apache.logging.log4j.LogManager.getLogger("PlanRuntime")
+
+    private fun failedRun(handle: ProgramHandle, durationMs: Long, e: Throwable): ModuleRun {
+        // The summary in the journal carries the message; the log carries where it came from.
+        log.warn("Module run on '{}' failed", handle.name, e)
+        return ModuleRun(
+            result = mapOf("error" to (e.message ?: e.javaClass.simpleName)),
+            status = AkibaModule.FAILED,
+            statusName = "FAILED",
+            durationMs = durationMs,
+            programId = handle.id,
+            binaryId = handle.binaryId,
+        )
+    }
 
     /**
      * Builds a module the way its jar declares it. The five-argument shape is what every
