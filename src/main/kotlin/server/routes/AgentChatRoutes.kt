@@ -221,13 +221,25 @@ internal fun Route.agentChatRoutes(daemonHost: String, daemonPort: Int) {
                 throw e
             } finally {
                 // The worker had the project open; with it gone the index can be
-                // rebuilt, which is what keeps the browser's tree current.
+                // rebuilt, which is what keeps the browser's tree current. Skip that
+                // while a background tool (e.g. a run_plan batch) is still using the
+                // project: opening it here would take the lock the runner needs.
+                val backgroundBusy = runCatching {
+                    org.iotsplab.akiba.llm.tool.core.BackgroundTools.list(id).any {
+                        it.status == org.iotsplab.akiba.llm.tool.core.BackgroundToolTask.RUNNING
+                    }
+                }.getOrDefault(false)
                 sessionInfo.projectName?.takeIf { it.isNotBlank() }?.let { name ->
-                    runCatching {
-                        withContext(Dispatchers.IO) {
-                            // The index is keyed by the Ghidra projects root, not by
-                            // the session workspace directory.
-                            ProjectIndex.refresh(name, indexRoot)
+                    if (backgroundBusy) {
+                        org.apache.logging.log4j.LogManager.getLogger("AgentChatRoutes").info(
+                            "Skipping project index refresh for '{}': a background task is still running", name)
+                    } else {
+                        runCatching {
+                            withContext(Dispatchers.IO) {
+                                // The index is keyed by the Ghidra projects root, not by
+                                // the session workspace directory.
+                                ProjectIndex.refresh(name, indexRoot)
+                            }
                         }
                     }
                 }

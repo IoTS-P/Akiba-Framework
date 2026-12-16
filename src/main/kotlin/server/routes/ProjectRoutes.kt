@@ -605,39 +605,22 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
             return@get call.respond(HttpStatusCode.NotFound, mapOf("error" to "Project '$projectName' not found"))
         }
 
-        try {
-            WorkspaceManager.openOrCreateInteractiveProject(projectName, false, projectDirectory)
-            val project = WorkspaceManager.project
-
-            try {
-                project.projectData.refresh(true)
-            } catch (e: Exception) {
-                swallowedLog.warn("projectRoutes: {}", e.message)
-                /* best-effort */
-            }
-
-            val programs = mutableListOf<Map<String, Any?>>()
-            collectDomainFilesForListing(project.projectData.rootFolder).forEach { domainFile: DomainFile ->
-                val doc = domainFile.domainObjectClass
-                if (doc != null && Program::class.java.isAssignableFrom(doc)) {
-                    programs.add(mapOf(
-                        "name" to domainFile.name,
-                        "path" to domainFile.pathname,
-                    ))
-                }
-            }
-
-            WorkspaceManager.releaseActiveProject()
-
+        // Answer from the project's index rather than opening the Ghidra project here:
+        // opening it takes the lock a worker or a running plan needs, and listing the
+        // tree is exactly what the index is for (the same source the Projects page reads).
+        val entries = runCatching { ProjectIndex.entries(projectName, projectDirectory) }
+            .getOrDefault(emptyList())
+        val fresh = if (entries.isNotEmpty()) entries else {
+            runCatching { ProjectIndex.refresh(projectName, projectDirectory) }
+            runCatching { ProjectIndex.entries(projectName, projectDirectory) }.getOrDefault(emptyList())
+        }
+        val programs = fresh
+            .filter { !it.folder }
+            .map { mapOf<String, Any?>("name" to it.name, "path" to it.path) }
             // Folder traversal returns programs in whatever order the project data holds
             // them; the picker reads like a file list instead: by name, digits as numbers.
-            programs.sortWith(compareBy(PROGRAM_NAME_ORDER) { it["name"]?.toString() ?: "" })
-            call.respond(mapOf("programs" to programs))
-        } catch (e: Exception) {
-            logger.error("[programs] failed to list programs in '$projectName': ${e.message}", e)
-            val (status, body) = errorPayload(e)
-            call.respond(status, body)
-        }
+            .sortedWith(compareBy(PROGRAM_NAME_ORDER) { it["name"]?.toString() ?: "" })
+        call.respond(mapOf("programs" to programs))
     }
 
     /**

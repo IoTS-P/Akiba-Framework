@@ -62,6 +62,45 @@ class CliPlanRuntime(
         WorkspaceManager.releaseActiveProject()
     }
 
+    /**
+     * Opens [name] for a module batch, waiting out a short lock held by someone else.
+     *
+     * The server briefly opens the project to rebuild its index after a turn, and the UI
+     * opens it to list programs; a plan launched in the background (or run while the page
+     * is open) would otherwise fail immediately with "Unable to lock project". A lock that
+     * does not clear within [waitMs] is a real conflict and is rethrown.
+     */
+    private fun openForRun(name: String, waitMs: Long = 60_000): ghidra.base.project.GhidraProject {
+        val deadline = System.currentTimeMillis() + waitMs
+        var announced = false
+        while (true) {
+            try {
+                return WorkspaceManager.openOrCreateInteractiveProject(name, false, projectsRoot)
+            } catch (e: Exception) {
+                if (!isProjectLockFailure(e) || System.currentTimeMillis() >= deadline) throw e
+                if (!announced) {
+                    println("project '$name' is locked by another process; waiting for it (up to ${waitMs / 1000}s)")
+                    announced = true
+                }
+                Thread.sleep(500)
+            }
+        }
+    }
+
+    private fun isProjectLockFailure(e: Throwable): Boolean {
+        var current: Throwable? = e
+        while (current != null) {
+            val message = current.message ?: ""
+            if (message.contains("Unable to lock project", ignoreCase = true) ||
+                message.contains("FileInUseException", ignoreCase = true) ||
+                message.contains("project is locked", ignoreCase = true) ||
+                current.javaClass.simpleName.contains("LockException")
+            ) return true
+            current = current.cause
+        }
+        return false
+    }
+
     private fun deleteOnDisk(name: String) {
         listOf(projectsRoot.resolve("$name.gpr"), projectsRoot.resolve("$name.rep"))
             .forEach { runCatching { it.toFile().deleteRecursively() } }
@@ -247,7 +286,7 @@ class CliPlanRuntime(
             handle.project
                 ?: throw PlanException("Program '${handle.name}' does not say which project it lives in")
         }.forEach { (projectName, handles) ->
-            val project = WorkspaceManager.openOrCreateInteractiveProject(projectName, false, projectsRoot)
+            val project = openForRun(projectName)
             try {
                 handles.forEach { handle -> runs[handle.id] = runOn(project, handle, specFor(handle)) }
             } finally {
