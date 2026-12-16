@@ -23,8 +23,22 @@ import java.nio.file.Path
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
-/** Largest file the editor will open; beyond this it is a download, not a document. */
+/** Largest file the editor will open; beyond this it is shown as a head+tail preview. */
 private const val MAX_EDIT_BYTES = 4L * 1024 * 1024
+
+/** How much of a file too large to edit is shown from each end. */
+private const val PREVIEW_SIDE_BYTES = 1024L * 1024
+
+/** Read at most [length] bytes from [offset]; short reads happen when the file changes under us. */
+private fun readSlice(target: Path, offset: Long, length: Int): ByteArray {
+    if (length <= 0) return ByteArray(0)
+    return java.io.RandomAccessFile(target.toFile(), "r").use { raf ->
+        raf.seek(offset)
+        val buffer = ByteArray(length)
+        val read = raf.read(buffer)
+        if (read <= 0) ByteArray(0) else buffer.copyOf(read)
+    }
+}
 
 /**
  * Browsing and editing the two kinds of workspace Akiba keeps.
@@ -104,9 +118,27 @@ private suspend fun ApplicationCall.readFile(daemonHost: String, daemonPort: Int
 
     val size = Files.size(target)
     if (size > MAX_EDIT_BYTES) {
+        // A big file (a plan's run.jsonl, a dump) still has to be inspectable: show its first
+        // and last megabyte, read-only, and let the tree download the whole thing.
+        val head = readSlice(target, 0, minOf(PREVIEW_SIDE_BYTES, size).toInt())
+        val tailStart = maxOf(0L, size - PREVIEW_SIDE_BYTES)
+        val tail = readSlice(target, tailStart, (size - tailStart).toInt())
+        val binary = head.any { it == 0.toByte() } || tail.any { it == 0.toByte() }
+        val omitted = maxOf(0L, size - head.size - tail.size)
+        val content = if (binary) "" else buildString {
+            append(String(head, Charsets.UTF_8))
+            append("\n… [").append(omitted).append(" bytes omitted — preview only; download the full file] …\n")
+            append(String(tail, Charsets.UTF_8))
+        }
         return respond(
-            HttpStatusCode.PayloadTooLarge,
-            mapOf("error" to "File is $size bytes; download it instead of opening it."),
+            mapOf(
+                "path" to relative(root, target),
+                "size" to size,
+                "binary" to binary,
+                "content" to content,
+                "truncated" to true,
+                "modified" to runCatching { Files.getLastModifiedTime(target).toMillis() }.getOrDefault(0L),
+            ),
         )
     }
     val bytes = Files.readAllBytes(target)
@@ -117,6 +149,7 @@ private suspend fun ApplicationCall.readFile(daemonHost: String, daemonPort: Int
             "size" to size,
             "binary" to binary,
             "content" to if (binary) "" else String(bytes, Charsets.UTF_8),
+            "truncated" to false,
             "modified" to Files.getLastModifiedTime(target).toMillis(),
         ),
     )

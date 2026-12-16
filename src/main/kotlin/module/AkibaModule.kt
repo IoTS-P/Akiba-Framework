@@ -179,11 +179,12 @@ abstract class AkibaModule (
      * Bringing a file into Akiba is what makes an id; a program's identity for the filesystem is
      * its path, which is also what a person would look for.
      */
-    val programWorkspaceRoot: Path by lazy {
-        val projectName = WorkspaceManager.projectName ?: "default"
-        val programPath = program?.domainFile?.pathname ?: "/${program?.name ?: "program"}"
-        WorkspacePaths.programRoot(mainConf.workspaceRoot, projectName, programPath)
-    }
+    val programWorkspaceRoot: Path
+        get() {
+            val projectName = WorkspaceManager.projectName ?: "default"
+            val programPath = program?.domainFile?.pathname ?: "/${program?.name ?: "program"}"
+            return WorkspacePaths.programRoot(mainConf.workspaceRoot, projectName, programPath)
+        }
 
     /**
      * The root this module's output hangs under.
@@ -219,16 +220,31 @@ abstract class AkibaModule (
     open val workspaceIsScopeRoot: Boolean
         get() = false
 
-    val workspaceDir: Path by lazy {
-        val stamp = java.time.LocalDateTime.now()
-            .format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
-        val dir = if (workspaceIsScopeRoot) workspaceScopeRoot else WorkspacePaths.moduleOutput(
-            workspaceScopeRoot, this.javaClass.simpleName, workspaceOutputIsTimestamped, stamp,
-        )
-        if (!Files.exists(dir)) Files.createDirectories(dir)
-        provisionBinaryLink(dir)
-        dir
-    }
+    // A resident agent worker reuses one module instance across turns, sessions and programs,
+    // so the workspace cannot be cached blindly: the first session to touch it would otherwise
+    // keep pointing at a directory that later turns (or a deleted session) no longer own.
+    private var moduleDirCache: Pair<Path, Path>? = null
+
+    val workspaceDir: Path
+        get() {
+            val scope = workspaceScopeRoot
+            val dir = if (workspaceIsScopeRoot) scope else synchronized(this) {
+                val cached = moduleDirCache
+                if (cached != null && cached.first == scope) cached.second
+                else {
+                    val stamp = java.time.LocalDateTime.now()
+                        .format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
+                    val created = WorkspacePaths.moduleOutput(
+                        scope, this.javaClass.simpleName, workspaceOutputIsTimestamped, stamp,
+                    )
+                    moduleDirCache = scope to created
+                    created
+                }
+            }
+            if (!Files.exists(dir)) Files.createDirectories(dir)
+            provisionBinaryLink(dir)
+            return dir
+        }
 
     /** Copy the binary once per program and expose it inside [dir] as `binary`. */
     private fun provisionBinaryLink(dir: Path) {
