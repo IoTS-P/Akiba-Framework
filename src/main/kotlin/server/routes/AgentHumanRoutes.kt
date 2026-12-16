@@ -5,10 +5,18 @@ import io.ktor.server.application.*
 import io.ktor.server.request.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.iotsplab.akiba.data.database.AgentDatabaseClient
 import org.iotsplab.akiba.llm.agent.module.tool
+import org.iotsplab.akiba.llm.agent.runtime.RuntimeState
+import org.iotsplab.akiba.llm.config.LLMKeyFileStore
+import org.iotsplab.akiba.managers.ProjectWorkers
+import org.iotsplab.akiba.managers.TurnBroker
 import org.iotsplab.akiba.llm.tool.core.ConfirmationManager
 import org.iotsplab.akiba.llm.tool.core.ToolInterrupts
 import org.iotsplab.akiba.llm.tool.core.ToolRunner
@@ -315,6 +323,20 @@ internal fun Route.agentHumanRoutes(daemonHost: String, daemonPort: Int) {
         call.respond(mapOf("tasks" to tasks))
     }
 
+    // Remove one finished task (taskId) or all finished tasks for the conversation.
+    // Running tasks are never removed this way.
+    delete("/agent/background-tools") {
+        if (!call.requireAuthenticated()) return@delete
+        val sessionId = call.request.queryParameters["sessionId"]?.takeIf { it.isNotBlank() }
+        val taskId = call.request.queryParameters["taskId"]?.takeIf { it.isNotBlank() }
+        val removed = if (taskId != null) {
+            if (org.iotsplab.akiba.llm.tool.core.BackgroundTools.removeFinished(sessionId, taskId)) 1 else 0
+        } else {
+            org.iotsplab.akiba.llm.tool.core.BackgroundTools.clearFinished(sessionId)
+        }
+        call.respond(mapOf("removed" to removed))
+    }
+
     // Full output of one background task for the completed-tasks panel. The file lives in
     // the session workspace (worker and server share it); tasks started in this JVM also
     // keep a bounded copy in memory. Finished tasks remain available for 24 hours.
@@ -370,6 +392,41 @@ internal fun Route.agentHumanRoutes(daemonHost: String, daemonPort: Int) {
         ))
     }
 
+    // A background call finished in a worker. Queue a wake turn for its conversation: manual
+    // conversations park as closed after a turn, so the mailbox note alone would sit unread.
+    // If the conversation is still running, wait for that turn to end and wake only when the
+    // note is still unread.
+    post("/agent/internal/session/wake") {
+        val instance = call.requireInstanceHeader() ?: return@post
+        if (instance.isBlank()) {
+            call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing instance header"))
+            return@post
+        }
+        val req = try {
+            call.receive<BackgroundWakeRequest>()
+        } catch (e: Exception) {
+            call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Invalid wake request: ${e.message}"))
+            return@post
+        }
+        val sid = req.sessionId.takeIf { it.isNotBlank() }
+            ?: return@post call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing sessionId"))
+        try {
+            val info = withDaemonSession(daemonHost, daemonPort, instance) { dbClient ->
+                AgentDatabaseClient(dbClient).getSession(sid)
+            }
+            val status = wakeSessionForBackgroundTask(
+                daemonHost, daemonPort, instance, sid, info,
+                DaemonIdentities.ownerOf(instance) ?: "akiba", req,
+            )
+            call.respond(mapOf("status" to status, "sessionId" to sid))
+        } catch (e: Exception) {
+            call.respond(
+                HttpStatusCode.InternalServerError,
+                mapOf("error" to "Could not wake session: ${e.message ?: e.javaClass.simpleName}"),
+            )
+        }
+    }
+
     // ------ Internal: a worker mirrors one background task here -------------
     post("/agent/internal/background-tool") {
         val instance = call.requireInstanceHeader() ?: return@post
@@ -403,5 +460,137 @@ internal fun Route.agentHumanRoutes(daemonHost: String, daemonPort: Int) {
             )
         )
         call.respond(mapOf("status" to "ok"))
+    }
+}
+
+/** Pending "wake after this turn ends" checks, one per conversation. */
+private val pendingBackgroundWakes = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+private val backgroundWakeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+/**
+ * Queue a follow-up turn for a conversation whose background task just finished.
+ *
+ * Returns "submitted", "scheduled" (a turn is already running; will re-check once it ends)
+ * or a reason the wake was skipped.
+ */
+internal suspend fun wakeSessionForBackgroundTask(
+    daemonHost: String,
+    daemonPort: Int,
+    instance: String,
+    sessionId: String,
+    info: AgentDatabaseClient.SessionInfo,
+    username: String,
+    request: BackgroundWakeRequest,
+): String {
+    if (!ProjectWorkers.poolingEnabled) return "pooling-disabled"
+    if (ProjectWorkers.broker.hasWorkForSession(sessionId)) {
+        scheduleBackgroundWakeAfterTurn(daemonHost, daemonPort, instance, sessionId, username, request)
+        return "scheduled"
+    }
+    return if (enqueueBackgroundWake(daemonHost, daemonPort, instance, sessionId, info, username, request)) {
+        "submitted"
+    } else "skipped"
+}
+
+private suspend fun enqueueBackgroundWake(
+    daemonHost: String,
+    daemonPort: Int,
+    instance: String,
+    sessionId: String,
+    info: AgentDatabaseClient.SessionInfo,
+    username: String,
+    request: BackgroundWakeRequest,
+): Boolean {
+    val modelName = info.modelName?.takeIf { it.isNotBlank() } ?: return false
+    val key = LLMKeyFileStore.load().firstOrNull { entry ->
+        entry.modelNames.any { it.equals(modelName, ignoreCase = true) }
+    } ?: return false
+    val project = info.projectName?.takeIf { it.isNotBlank() } ?: "session:$sessionId"
+    val llm = TurnBroker.TurnLlm(
+        provider = key.provider,
+        modelName = modelName,
+        apiKey = key.apiKey,
+        baseUrl = key.baseUrl,
+    )
+    val task = request.taskId?.take(8)?.takeIf { it.isNotBlank() }
+    val tool = request.toolName?.takeIf { it.isNotBlank() } ?: "background tool"
+    val outcome = request.status?.takeIf { it.isNotBlank() } ?: "done"
+    val path = request.outputPath?.takeIf { it.isNotBlank() }
+    val prompt = buildString {
+        append("[background task finished] $tool")
+        if (task != null) append(" task $task")
+        append(" finished with status $outcome")
+        if (path != null) append("; its output is at $path")
+        append(". The completion notice is in your mailbox. Read the output, continue the work ")
+        append("it belonged to, and report the result to the user without waiting to be asked.")
+    }
+    val turn = TurnBroker.Turn(
+        id = java.util.UUID.randomUUID().toString(),
+        project = project,
+        sessionId = sessionId,
+        programId = info.currentProgramId,
+        prompt = prompt,
+        systemPrompt = withCommonAgentRules(DEFAULT_AGENT_SYSTEM_PROMPT),
+        username = username,
+        programName = info.currentProgram,
+        llm = llm,
+    )
+    // Mark the session running before queueing so the UI shows the wake turn; the worker
+    // parks it back to closed when the turn ends.
+    withDaemonSession(daemonHost, daemonPort, instance) { dbClient ->
+        val agentDb = AgentDatabaseClient(dbClient)
+        agentDb.updateSession(sessionId, status = "running")
+        runCatching {
+            agentDb.setRuntimeState(sessionId, RuntimeState.RUNNING.wire(), "background_task_finished")
+        }
+    }
+    val queued = ProjectWorkers.broker.submit(turn)
+    if (!queued) {
+        withDaemonSession(daemonHost, daemonPort, instance) { dbClient ->
+            val agentDb = AgentDatabaseClient(dbClient)
+            runCatching { agentDb.updateSession(sessionId, status = "closed") }
+            runCatching { agentDb.setRuntimeState(sessionId, RuntimeState.CLOSED.wire(), "background_wake_queue_full") }
+        }
+    }
+    return queued
+}
+
+/** Wait for the conversation's current turn to end, then wake only if the notice is unread. */
+private fun scheduleBackgroundWakeAfterTurn(
+    daemonHost: String,
+    daemonPort: Int,
+    instance: String,
+    sessionId: String,
+    username: String,
+    request: BackgroundWakeRequest,
+) {
+    if (!pendingBackgroundWakes.add(sessionId)) return
+    backgroundWakeScope.launch {
+        try {
+            // Ten minutes is far beyond a normal turn; the loop ends as soon as the worker
+            // is free, which is usually within a few seconds.
+            repeat(300) {
+                delay(2_000)
+                if (ProjectWorkers.broker.hasWorkForSession(sessionId)) return@repeat
+                val unread = runCatching {
+                    withDaemonSession(daemonHost, daemonPort, instance) { dbClient ->
+                        AgentDatabaseClient(dbClient).countUnreadMailbox(sessionId)
+                    }
+                }.getOrDefault(0)
+                if (unread > 0) {
+                    val info = runCatching {
+                        withDaemonSession(daemonHost, daemonPort, instance) { dbClient ->
+                            AgentDatabaseClient(dbClient).getSession(sessionId)
+                        }
+                    }.getOrNull()
+                    if (info != null) {
+                        enqueueBackgroundWake(daemonHost, daemonPort, instance, sessionId, info, username, request)
+                    }
+                }
+                return@launch
+            }
+        } finally {
+            pendingBackgroundWakes.remove(sessionId)
+        }
     }
 }

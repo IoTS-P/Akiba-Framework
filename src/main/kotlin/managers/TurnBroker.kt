@@ -157,6 +157,13 @@ class TurnBroker(private val capacityPerSession: Int = 8) {
         const val CANCELLED: String = "cancelled by user"
     }
 
+    /** True when [sessionId] has a turn running or waiting in any project. */
+    @Synchronized
+    fun hasWorkForSession(sessionId: String): Boolean {
+        if (running.values.any { it == sessionId }) return true
+        return byProject.values.any { slots -> slots[sessionId]?.turns?.isNotEmpty() == true }
+    }
+
     /** Turns queued for [project] across all its sessions. */
     @Synchronized
     fun pending(project: String): Int = byProject[project]?.values?.sumOf { it.turns.size } ?: 0

@@ -314,6 +314,14 @@ internal data class ManualAgentWorkerConfig(
 
 
 /** One background tool task, as the panel lists it and as a worker reports it. */
+data class BackgroundWakeRequest(
+    val sessionId: String = "",
+    val taskId: String? = null,
+    val toolName: String? = null,
+    val status: String? = null,
+    val outputPath: String? = null,
+)
+
 data class BackgroundTaskDto(
     val id: String = "",
     val sessionId: String = "",

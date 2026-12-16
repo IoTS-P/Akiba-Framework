@@ -1,5 +1,10 @@
 package org.iotsplab.akiba.llm.agent.core
 
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import java.time.Duration
 import java.util.UUID
 import kotlin.system.measureTimeMillis
 import kotlinx.coroutines.delay
@@ -448,6 +453,49 @@ class StrategyContext(
                 "could not tell session {} that background '{}' finished: {}",
                 owner, task.toolName, e.message,
             )
+        }
+        requestBackgroundWake(owner, task)
+    }
+
+    /**
+     * Asks the server to wake [owner] with a fresh turn because a background call finished.
+     *
+     * A manual conversation parks as one-shot/closed when its turn ends, so writing the
+     * completion note into its mailbox is not enough: nothing is polling that mailbox. The
+     * server owns the turn queue and can queue the wake-up on the project's resident worker;
+     * it skips the request while the session is already running and picks it up afterwards
+     * only if the note is still unread.
+     */
+    private fun requestBackgroundWake(owner: String, task: BackgroundToolTask) {
+        val port = runCatching {
+            org.iotsplab.akiba.llm.agent.stream.StreamingChunkPusher.pushPort()
+        }.getOrNull() ?: return
+        try {
+            val body = org.iotsplab.akiba.utils.AkibaJson.mapper.writeValueAsString(
+                mapOf(
+                    "sessionId" to owner,
+                    "taskId" to task.id,
+                    "toolName" to task.toolName,
+                    "status" to task.status,
+                    "outputPath" to task.outputPath,
+                )
+            )
+            val instance = System.getenv("AKIBA_MANUAL_AGENT_INSTANCE")
+                ?.takeIf { it.isNotBlank() } ?: "akiba-instance"
+            val builder = HttpRequest.newBuilder()
+                .uri(URI.create("http://127.0.0.1:$port/api/agent/internal/session/wake"))
+                .timeout(Duration.ofSeconds(3))
+                .header("Content-Type", "application/json")
+                .header("X-Akiba-Instance", instance)
+            org.iotsplab.akiba.utils.InternalToken.readOrNull()
+                ?.let { builder.header(org.iotsplab.akiba.utils.InternalToken.HEADER, it) }
+            val response = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build()
+                .send(builder.POST(HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.discarding())
+            if (response.statusCode() !in 200..299) {
+                strategyLog.warn("background wake for {} rejected: HTTP {}", owner.take(8), response.statusCode())
+            }
+        } catch (e: Exception) {
+            strategyLog.warn("could not request wake for session {}: {}", owner.take(8), e.message)
         }
     }
 

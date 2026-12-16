@@ -196,6 +196,35 @@ object BackgroundTools {
         tasks[task.id] = task
     }
 
+    /** Hide one finished task from the list (a running task cannot be dismissed). */
+    fun removeFinished(sessionId: String?, taskId: String): Boolean {
+        val task = tasks[taskId]?.takeIf { sessionId == null || it.sessionId == sessionId }
+            ?: tasks.values.firstOrNull {
+                it.id.startsWith(taskId) && (sessionId == null || it.sessionId == sessionId)
+            }
+            ?: return false
+        if (task.finishedAt == null) return false
+        tasks.remove(task.id)
+        finalOutputs.remove(task.id)
+        streamed.remove(task.id)
+        targets.remove(task.id)
+        return true
+    }
+
+    /** Hide every finished task, optionally only those belonging to [sessionId]. */
+    fun clearFinished(sessionId: String?): Int {
+        val finished = tasks.values.filter {
+            it.finishedAt != null && (sessionId == null || it.sessionId == sessionId)
+        }
+        finished.forEach { task ->
+            tasks.remove(task.id)
+            finalOutputs.remove(task.id)
+            streamed.remove(task.id)
+            targets.remove(task.id)
+        }
+        return finished.size
+    }
+
     private fun prune() {
         val cutoff = System.currentTimeMillis() - KEEP_FINISHED_MS
         val stale = tasks.values.filter { it.finishedAt != null && it.finishedAt < cutoff }
