@@ -99,6 +99,14 @@ class Tool(
      * than an ordinary tool result and would lose its middle at the default limit.
      */
     val contextMaxChars: Int? = null,
+    /**
+     * Whether this tool's output is written to an output file in the workspace (and counts
+     * toward the 50-file quota). Set false for cheap inspection calls (background_tasks,
+     * list_modules, reading a skill or workspace file): their output is still shown to the
+     * model and stored with the observation, but saving a second copy in tool-outputs only
+     * evicts the outputs that matter.
+     */
+    val saveOutputFile: Boolean = true,
     val execute: (Map<String, Any?>) -> String
 ) {
     private val mapper = AkibaJson.mapper
@@ -128,12 +136,13 @@ class Tool(
         type = "string",
         description = "File to write this tool's output to (workspace-relative, or absolute). " +
             "Omitted: tool-outputs/<tool>-<timestamp>-<id>.log in the workspace. The result " +
-            "shows the path; only that path is kept in the conversation database.",
+            "shows the path used.",
         required = false,
     )
 
     /** [parameters] plus the runtime-provided background switch and output file. */
-    val allParameters: List<ToolParameter> = parameters + backgroundParameter + outputFileParameter
+    val allParameters: List<ToolParameter> =
+        parameters + backgroundParameter + if (saveOutputFile) listOf(outputFileParameter) else emptyList()
 
     /** True when this call asked to run in the background. */
     fun backgroundRequested(args: Map<String, Any?>): Boolean = when (val value = args[BACKGROUND_ARG]) {

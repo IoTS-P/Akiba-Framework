@@ -301,18 +301,24 @@ class StrategyContext(
         // Write tool result to transcript
         transcript?.writeToolResult(toolCall.name, rawResult, durationMs)
 
-        // The output text goes to a file in the workspace; everything that reaches the
-        // database below (audit row, tool message, auto-memory) carries only that path.
+        // Tools that still want a full log write it to the workspace; cheap inspection
+        // tools (background_tasks, list_modules, file/skill reads) skip the file so they do
+        // not push real outputs out of the 50-file quota. Either way the observation the
+        // model sees is what the conversation stores.
         val workspace = ToolOutputFiles.workspaceDirFor(sessionId)
-        val output = ToolOutputFiles.targetFor(
-            workspace,
-            toolCall.name,
-            toolCall.arguments[OUTPUT_FILE_ARG] as? String,
-        )
-        val saved = ToolOutputFiles.save(output, rawResult, workspace)
+        val output = if (tool.saveOutputFile) {
+            ToolOutputFiles.targetFor(
+                workspace,
+                toolCall.name,
+                toolCall.arguments[OUTPUT_FILE_ARG] as? String,
+            )
+        } else {
+            null
+        }
+        val saved = output?.let { ToolOutputFiles.save(it, rawResult, workspace) }
 
         val resultUuid = UUID.randomUUID().toString()
-        val stored = ToolResultContext.prepareForStorage(rawResult, saved)
+        val stored = ToolResultContext.prepareForStorage(rawResult, saved, inline = output == null)
 
         val isError = rawResult.startsWith("Tool '${toolCall.name}' execution error")
         val duplicateDetection = toolResultDuplicateDetector?.inspect(
@@ -340,8 +346,8 @@ class StrategyContext(
                     toolName = toolCall.name,
                     toolArgs = toolCall.argumentsJson,
                     resultUuid = resultUuid,
-                    resultSummary = output.display,
-                    resultContent = output.display,
+                    resultSummary = output?.display ?: rawResult.take(200),
+                    resultContent = output?.display,
                     resultOriginalBytes = stored.originalBytes,
                     resultStoredBytes = stored.storedBytes,
                     resultTruncated = stored.truncated,
@@ -363,15 +369,16 @@ class StrategyContext(
         var result = ToolResultContext.formatCurrentResult(
             rawResult,
             stored,
-            output.display,
+            output?.display,
             tool.contextMaxChars ?: ToolResultContext.CONTEXT_MAX_CHARS,
         )
         duplicateDetection?.toObservationPrefix(toolCall.name)?.let { prefix ->
             result = "$prefix\n\n$result"
         }
 
-        // Auto-remember significant tool results
-        if (memoryManager != null && auditToolCalls &&
+        // Auto-remember significant tool results (only ones worth keeping; inspection
+        // calls that skip the output file would just fill memories with noise).
+        if (memoryManager != null && auditToolCalls && output != null &&
             result.length >= 100 &&
             !rawResult.startsWith("Tool '${toolCall.name}' execution error")
         ) {

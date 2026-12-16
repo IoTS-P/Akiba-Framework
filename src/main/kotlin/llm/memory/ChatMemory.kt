@@ -276,13 +276,10 @@ class PersistentChatMemory(
     override fun add(role: String, content: String) {
         // Persist to database
         val assigned: List<Int> = try {
-            val data = if (role == "tool") {
-                // Tool output is kept in a workspace file; the row stores only its path.
-                val stored = ToolOutputFiles.referenceFromObservation(content) ?: content
-                AgentDatabaseClient.MessageData(role = role, content = stored, toolResult = stored)
-            } else {
-                AgentDatabaseClient.MessageData(role = role, content = content)
-            }
+            // Tool rows keep the observation the model saw (a bounded context view); the
+            // full log stays in the workspace file, so the row is both displayable in the UI
+            // and available forever without pulling a huge raw output into the database.
+            val data = AgentDatabaseClient.MessageData(role = role, content = content, toolResult = if (role == "tool") content else null)
             agentDbClient.appendMessages(sessionId, listOf(data))
         } catch (e: Exception) {
             logger.error("Failed to persist message to DB for session $sessionId", e)
@@ -306,16 +303,16 @@ class PersistentChatMemory(
         // For tool messages, persist full metadata
         val assigned: List<Int> = try {
             if (message.role == "tool") {
-                val stored = ToolOutputFiles.referenceFromObservation(message.content) ?: message.content
                 agentDbClient.appendMessages(
                     sessionId,
                     listOf(
                         AgentDatabaseClient.MessageData(
                             role = "tool",
-                            content = stored,
+                            content = message.content,
                             toolCallId = message.toolCallId,
                             toolName = message.toolName,
-                            toolResult = stored
+                            toolCallArgs = message.toolCallArgs,
+                            toolResult = message.content
                         )
                     )
                 )
@@ -355,19 +352,18 @@ class PersistentChatMemory(
         result: String?
     ) {
         val assigned: List<Int> = try {
-            // The buffer keeps the whole observation for the model; the database row keeps
-            // only the path of the file the output was saved to.
-            val stored = result?.let { ToolOutputFiles.referenceFromObservation(it) ?: it }
+            // The database row keeps the whole observation (bounded context view) so the
+            // transcript shows the real output and the model gets it back after reload.
             agentDbClient.appendMessages(
                 sessionId,
                 listOf(
                     AgentDatabaseClient.MessageData(
                         role = "tool",
-                        content = stored,
+                        content = result ?: "",
                         toolCallId = toolCallId,
                         toolName = toolName,
                         toolCallArgs = args,
-                        toolResult = stored
+                        toolResult = result ?: ""
                     )
                 )
             )

@@ -309,9 +309,65 @@ internal fun Route.agentHumanRoutes(daemonHost: String, daemonPort: Int) {
                 durationMs = task.durationMs,
                 resultSummary = task.resultSummary,
                 error = task.error,
+                outputPath = task.outputPath,
             )
         }
         call.respond(mapOf("tasks" to tasks))
+    }
+
+    // Full output of one background task for the completed-tasks panel. The file lives in
+    // the session workspace (worker and server share it); tasks started in this JVM also
+    // keep a bounded copy in memory. Finished tasks remain available for 24 hours.
+    get("/agent/background-tools/output") {
+        if (!call.requireAuthenticated()) return@get
+        val instance = call.requireInstanceHeader() ?: return@get
+        val sessionId = call.request.queryParameters["sessionId"]?.takeIf { it.isNotBlank() }
+            ?: return@get call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing sessionId"))
+        val taskId = call.request.queryParameters["taskId"]?.takeIf { it.isNotBlank() }
+            ?: return@get call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing taskId"))
+        val task = org.iotsplab.akiba.llm.tool.core.BackgroundTools.list(sessionId)
+            .firstOrNull { it.id == taskId || it.id.startsWith(taskId) }
+            ?: return@get call.respond(HttpStatusCode.NotFound, mapOf("error" to "No such background task"))
+        val inMemory = org.iotsplab.akiba.llm.tool.core.BackgroundTools.outputOf(task.id)
+        if (inMemory.isNotEmpty()) {
+            return@get call.respond(mapOf(
+                "taskId" to task.id,
+                "output" to inMemory,
+                "path" to task.outputPath,
+                "source" to "memory",
+            ))
+        }
+        val path = task.outputPath
+            ?: return@get call.respond(HttpStatusCode.NotFound, mapOf("error" to "This task has no output file"))
+        val project = runCatching {
+            withDaemonSession(daemonHost, daemonPort, instance) { dbClient ->
+                AgentDatabaseClient(dbClient).getSession(sessionId).projectName
+            }
+        }.getOrNull() ?: "manual-agent-${sessionId.take(8)}"
+        val root = org.iotsplab.akiba.managers.WorkspacePaths.sessionRoot(
+            org.iotsplab.akiba.managers.ConfigManager.mainConf.workspaceRoot,
+            project,
+            sessionId,
+        )
+        val target = org.iotsplab.akiba.managers.WorkspacePaths.resolveInside(root, path)
+        if (target == null || !java.nio.file.Files.isRegularFile(target)) {
+            return@get call.respond(HttpStatusCode.NotFound, mapOf("error" to "Output file is no longer available"))
+        }
+        val limit = 4 * 1024 * 1024
+        val size = java.nio.file.Files.size(target)
+        if (size > limit) {
+            return@get call.respond(
+                HttpStatusCode.PayloadTooLarge,
+                mapOf("error" to "Output file is $size bytes; download it from the workspace instead."),
+            )
+        }
+        val text = String(java.nio.file.Files.readAllBytes(target), Charsets.UTF_8)
+        call.respond(mapOf(
+            "taskId" to task.id,
+            "output" to text,
+            "path" to path,
+            "source" to "file",
+        ))
     }
 
     // ------ Internal: a worker mirrors one background task here -------------
@@ -343,6 +399,7 @@ internal fun Route.agentHumanRoutes(daemonHost: String, daemonPort: Int) {
                 durationMs = dto.durationMs,
                 resultSummary = dto.resultSummary,
                 error = dto.error,
+                outputPath = dto.outputPath,
             )
         )
         call.respond(mapOf("status" to "ok"))

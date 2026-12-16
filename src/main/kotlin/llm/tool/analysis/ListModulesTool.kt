@@ -23,7 +23,8 @@ fun ListModulesTool(): Tool = Tool(
         appendLine("Each entry includes the fully-qualified class name and the source jar file.")
         appendLine("Use this to discover which modules are available before calling `run_module`.")
     },
-    parameters = emptyList()
+    parameters = emptyList(),
+    saveOutputFile = false,
 ) {
     val mapper = AkibaJson.mapper
 

@@ -310,6 +310,7 @@ private fun ReadWorkspaceFileTool(parent: AkibaModule): Tool = Tool(
     // The caller asked for this text (a skill dump, a script, a tool output) and the tool
     // already bounded it by maxChars/startLine/endLine; don't shrink its middle to the 8k view.
     contextMaxChars = 32_000,
+    saveOutputFile = false,
 ) { args ->
     val pathStr = args["path"] as? String
         ?: return@Tool "Error: 'path' parameter is required"
@@ -752,6 +753,7 @@ private fun ListWorkspaceDirTool(parent: AkibaModule): Tool = Tool(
         )
     ),
     dedupStrategy = ToolDedupStrategy.RESULT_HASH,
+    saveOutputFile = false,
 ) { args ->
     val pathStr = (args["path"] as? String)?.takeIf { it.isNotBlank() } ?: "."
     val recursive = args["recursive"] as? Boolean ?: false
@@ -1148,6 +1150,7 @@ private fun GrepWorkspaceTool(parent: AkibaModule): Tool = Tool(
         )
     ),
     dedupStrategy = ToolDedupStrategy.RESULT_HASH,
+    saveOutputFile = false,
 ) { args ->
     val patternStr = args["pattern"] as? String
         ?: return@Tool "Error: 'pattern' parameter is required"

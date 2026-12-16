@@ -325,4 +325,6 @@ data class BackgroundTaskDto(
     val durationMs: Long? = null,
     val resultSummary: String? = null,
     val error: String? = null,
+    /** Workspace-relative (or absolute) file holding the task's output, when one was saved. */
+    val outputPath: String? = null,
 )

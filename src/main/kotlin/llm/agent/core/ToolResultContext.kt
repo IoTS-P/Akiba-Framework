@@ -39,9 +39,22 @@ object ToolResultContext {
         val storagePolicy: String,
     )
 
-    /** Builds the metadata of a call's output; [saved] is what writing the file reported. */
-    fun prepareForStorage(raw: String, saved: ToolOutputFiles.Saved? = null): StoredResult {
+    /**
+     * Builds the metadata of a call's output; [saved] is what writing the file reported.
+     * [inline] is for tools that skip the output file: the observation itself is the only
+     * stored copy, so nothing is reported as truncated on disk.
+     */
+    fun prepareForStorage(raw: String, saved: ToolOutputFiles.Saved? = null, inline: Boolean = false): StoredResult {
         val originalBytes = byteSize(raw)
+        if (inline) {
+            return StoredResult(
+                originalBytes = originalBytes,
+                storedBytes = originalBytes,
+                truncated = false,
+                sha256 = sha256Hex(raw),
+                storagePolicy = "inline",
+            )
+        }
         return StoredResult(
             originalBytes = originalBytes,
             storedBytes = saved?.writtenBytes ?: originalBytes,

@@ -354,7 +354,7 @@ internal fun Route.agentSessionRoutes(daemonHost: String, daemonPort: Int) {
                 ).contextLength
             }
             call.respond(mapOf(
-                "messages" to filtered.map { it.toMessageResponse() },
+                "messages" to enrichLegacyToolOutputs(filtered, sessionInfo.projectName, id),
                 "totalInputTokens" to totalInput,
                 "totalOutputTokens" to totalOutput,
                 "lastInputTokens" to lastInputTokens,
@@ -704,5 +704,48 @@ internal fun Route.agentSessionRoutes(daemonHost: String, daemonPort: Int) {
             val (status, body) = errorPayload(e)
             call.respond(status, body)
         }
+    }
+}
+
+
+/**
+ * Old tool rows stored only `[tool output saved to tool-outputs/x.log]`. New rows keep the
+ * bounded observation itself, but a transcript written before that change should still show
+ * the real output: read the referenced file from the session workspace and rebuild the
+ * observation text (with the saved args, so parameters show up too). A missing file (pruned
+ * after 50 outputs, or a custom path outside the workspace) leaves the reference as is.
+ */
+private fun enrichLegacyToolOutputs(
+    messages: List<AgentDatabaseClient.MessageInfo>,
+    projectName: String?,
+    sessionId: String,
+): List<AgentMessageResponse> {
+    val ref = Regex("^\\[tool output saved to (.+)]$")
+    val root by lazy {
+        org.iotsplab.akiba.managers.WorkspacePaths.sessionRoot(
+            org.iotsplab.akiba.managers.ConfigManager.mainConf.workspaceRoot,
+            projectName ?: "manual-agent-${sessionId.take(8)}",
+            sessionId,
+        )
+    }
+    return messages.map { m ->
+        if (m.role != "tool") return@map m.toMessageResponse()
+        val text = (m.toolResult ?: m.content ?: "").trim()
+        val match = ref.find(text) ?: return@map m.toMessageResponse()
+        val rawPath = match.groupValues[1].trim()
+        val target = runCatching {
+            val p = java.nio.file.Path.of(rawPath)
+            if (p.isAbsolute) p.normalize().takeIf { it.startsWith(root.normalize()) }
+            else org.iotsplab.akiba.managers.WorkspacePaths.resolveInside(root, rawPath)
+        }.getOrNull()
+        if (target == null || !java.nio.file.Files.isRegularFile(target)) return@map m.toMessageResponse()
+        val size = runCatching { java.nio.file.Files.size(target) }.getOrDefault(Long.MAX_VALUE)
+        if (size > 512 * 1024) return@map m.toMessageResponse()
+        val content = runCatching {
+            String(java.nio.file.Files.readAllBytes(target), Charsets.UTF_8)
+        }.getOrNull() ?: return@map m.toMessageResponse()
+        val args = m.toolCallArgs?.takeIf { it.isNotBlank() } ?: "{}"
+        val obs = "**Observation (${m.toolName ?: "tool"}, args=$args):** $content"
+        m.copy(content = obs, toolResult = obs).toMessageResponse()
     }
 }

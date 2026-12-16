@@ -31,7 +31,7 @@ fun BackgroundTasksTool(parent: AgentModule): Tool = Tool(
         appendLine("a long plan's progress. Other tools report only when they finish.")
         appendLine("The preview is capped at 10 lines or 1024 bytes, whichever is shorter; the full")
         appendLine("output is in the task's output file (read it with read_file). Finished tasks stay")
-        appendLine("listed for 10 minutes, then disappear. Do not poll in a tight loop: check when you")
+        appendLine("listed for 24 hours, then disappear. Do not poll in a tight loop: check when you")
         appendLine("need to know where things stand.")
     },
     parameters = listOf(
@@ -41,6 +41,7 @@ fun BackgroundTasksTool(parent: AgentModule): Tool = Tool(
             required = false,
         ),
     ),
+    saveOutputFile = false,
 ) { args ->
     val sessionId = parent.agentSessionId
     if (sessionId.isNullOrBlank()) {

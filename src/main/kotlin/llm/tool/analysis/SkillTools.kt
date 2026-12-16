@@ -16,7 +16,8 @@ fun SearchSkillTool(username: String? = null, profile: AgentProfile = AgentProfi
     parameters = listOf(
         ToolParameter("query", "string", "Optional search text matched against skill id, name, description, triggers, tags, and file paths. If omitted, lists all skills.", required = false),
         ToolParameter("skillId", "string", "Optional exact skill id to inspect metadata and file list for one skill.", required = false)
-    )
+    ),
+    saveOutputFile = false,
 ) { args ->
     val user = username ?: "akiba"
     val query = firstStringArg(args, "query", "keyword", "q")
@@ -77,6 +78,7 @@ fun ReadSkillTool(username: String? = null, profile: AgentProfile = AgentProfile
     // Skill documents are reference material: the whole file (up to read_skill's own 20k
     // default) must reach the model, not a head/tail window of the default 8k view.
     contextMaxChars = 20_000,
+    saveOutputFile = false,
 ) { args ->
     val user = username ?: "akiba"
     val skillId = firstStringArg(args, "skillId", "skill", "id")

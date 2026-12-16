@@ -76,10 +76,14 @@ object BackgroundTools {
     private val targets = ConcurrentHashMap<String, ToolOutputFiles.Target>()
 
     /**
-     * How long a finished task stays listed (and its output readable), so the agent can look
-     * back at a run after the completion message arrives.
+     * How long a finished task stays listed (and its output readable). A day keeps the
+     * frontend's completed-tasks panel useful after the user comes back; the server's mirror
+     * holds the same window so a page reload still sees the tasks.
      */
-    private const val KEEP_FINISHED_MS = 10 * 60_000L
+    private const val KEEP_FINISHED_MS = 24 * 60 * 60_000L
+
+    /** Upper bound on finished tasks kept in memory, oldest dropped first. */
+    private const val MAX_FINISHED_TASKS = 100
 
     /**
      * Output kept per task: 1 MiB. Enough to read a whole plan's console output, small enough
@@ -116,21 +120,27 @@ object BackgroundTools {
         // Resolve the output file before the run starts, so `background_tasks` can already
         // name it while the call is still working.
         val workspace = ToolOutputFiles.workspaceDirFor(sessionId.ifBlank { null }, workspaceDir)
-        val target = ToolOutputFiles.targetFor(workspace, tool.name, args[OUTPUT_FILE_ARG] as? String)
+        val target = if (tool.saveOutputFile) {
+            ToolOutputFiles.targetFor(workspace, tool.name, args[OUTPUT_FILE_ARG] as? String)
+        } else {
+            null
+        }
         val task = BackgroundToolTask(
             id = UUID.randomUUID().toString(),
             sessionId = sessionId,
             toolName = tool.name,
             argsSummary = summarizeArgs(args - BACKGROUND_ARG - OUTPUT_FILE_ARG),
             startedAt = System.currentTimeMillis(),
-            outputPath = target.display,
+            outputPath = target?.display,
         )
         tasks[task.id] = task
         streamed[task.id] = StringBuilder()
-        targets[task.id] = target
-        // The file exists from the start (empty), so a reader never gets "File not found"
-        // mid-run; streamed chunks below fill it while the tool works.
-        ToolOutputFiles.touch(target)
+        if (target != null) {
+            targets[task.id] = target
+            // The file exists from the start (empty), so a reader never gets "File not found"
+            // mid-run; streamed chunks below fill it while the tool works.
+            ToolOutputFiles.touch(target)
+        }
         publish(task)
 
         work.launch {
@@ -147,7 +157,7 @@ object BackgroundTools {
             } finally {
                 currentTask.remove()
             }
-            ToolOutputFiles.save(target, output, workspace)
+            if (target != null) ToolOutputFiles.save(target, output, workspace)
             val finished = task.copy(
                 status = if (failed) BackgroundToolTask.FAILED else BackgroundToolTask.DONE,
                 finishedAt = System.currentTimeMillis(),
@@ -194,6 +204,16 @@ object BackgroundTools {
             finalOutputs.remove(task.id)
             streamed.remove(task.id)
             targets.remove(task.id)
+        }
+        val finished = tasks.values.filter { it.finishedAt != null }
+            .sortedByDescending { it.finishedAt }
+        if (finished.size > MAX_FINISHED_TASKS) {
+            finished.drop(MAX_FINISHED_TASKS).forEach { task ->
+                tasks.remove(task.id)
+                finalOutputs.remove(task.id)
+                streamed.remove(task.id)
+                targets.remove(task.id)
+            }
         }
     }
 
@@ -285,6 +305,7 @@ object BackgroundTools {
                     "durationMs" to task.durationMs,
                     "resultSummary" to task.resultSummary,
                     "error" to task.error,
+                    "outputPath" to task.outputPath,
                 )
             )
         } catch (e: Exception) {
