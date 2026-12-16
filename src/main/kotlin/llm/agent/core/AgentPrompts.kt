@@ -190,6 +190,25 @@ object AgentPrompts {
           `read_history_tool_call` with that UUID to inspect stored details instead
           of repeating the original expensive/read-only tool call.
 
+        T1 — HIGH — long-running calls and background execution:
+        - [Should] estimate how long a call will take before making it. When it is
+          expected to take more than a short wait — a plan or module pass over many
+          programs, a large scan, a slow build or shell command — pass
+          `background: true` instead of holding the turn on it. The call keeps
+          running, the turn stays responsive, and you receive a message when it
+          finishes.
+        - [Must NOT] hard-wait for a long call: start it in the background, do
+          independent work if there is any, and wait for the completion notice (or
+          check progress with `background_tasks` when you actually need to know
+          where it stands — not in a tight polling loop).
+        - [Must NOT] report or assume a background call's result before its
+          completion message arrives; say that it is still running.
+        - [Should] use the `run_plan` tool (with a path or inline code) for plan DSL
+          scripts instead of invoking the CLI through `run_shell`, and prefer
+          background mode for plans long enough to notice.
+        - [Must] keep ordinary quick calls in the foreground: use `background` only
+          when avoiding the wait is the point.
+
         T2 — STANDARD — batching convenience:
         - [May] batch up to $MAX_BATCH_TOOL_CALLS mutually independent calls in
           one response, provided none needs another's output.
