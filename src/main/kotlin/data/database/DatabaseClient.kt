@@ -38,6 +38,8 @@ import java.time.OffsetDateTime
 import java.time.ZoneOffset
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.channels.ClosedReceiveChannelException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.runBlocking
 import org.iotsplab.akiba.managers.BinaryMetadata
 import org.iotsplab.akiba.managers.ProgramManager
@@ -77,6 +79,9 @@ class DatabaseClient(
          * in akiba_db_daemon (the two components share no code, only the wire).
          */
         private const val WS_CLOSE_CONFLICT: Short = 4409
+
+        /** Lifetime cap the daemon accepts for a derived credential (30 days). */
+        const val MAX_DERIVED_CREDENTIAL_TTL_SECONDS: Long = 30L * 24 * 3600
 
         val httpClient: HttpClient = HttpClient {
             install(ContentNegotiation) {
@@ -191,6 +196,24 @@ class DatabaseClient(
     }
 
     suspend fun post(path: String, body: Any?, putToken: Boolean = true): Pair<HttpStatusCode, String> {
+        val usedToken = if (putToken) token ?: throw DatabaseDaemonException(null, "No token provided") else null
+        val first = postOnce(path, body, putToken)
+        if (!putToken || !isSessionRejected(first.first, first.second)) return first
+        val user = loginUsername ?: return first
+        val pass = loginPassword ?: return first
+        // A resident worker sits idle between turns; the daemon expires its token session
+        // after an hour of silence and the next turn would fail with "Get session failed".
+        // Sign in again with the credentials this client already used, once.
+        val refreshed = authMutex.withLock {
+            if (token != usedToken) true
+            else runCatching { loginRaw(user, pass) }.onFailure {
+                Log.current.warn("Database session refresh for '$user' failed: ${it.message}")
+            }.isSuccess
+        }
+        return if (refreshed) postOnce(path, body, putToken) else first
+    }
+
+    private suspend fun postOnce(path: String, body: Any?, putToken: Boolean): Pair<HttpStatusCode, String> {
         try {
             val response = httpClient.post("$urlHeader/$path") {
                 contentType(ContentType.Application.Json)
@@ -205,6 +228,17 @@ class DatabaseClient(
             Log.current.error("Database connection failed on $path: ${e.message}")
             throw DatabaseDaemonException(null, e.message)
         }
+    }
+
+    /** True when the daemon answered that our token session is gone (expired or daemon restarted). */
+    private fun isSessionRejected(status: HttpStatusCode, body: String): Boolean {
+        if (status == HttpStatusCode.Unauthorized) return true
+        if (status != HttpStatusCode.BadRequest) return false
+        return body.contains("Get session failed") ||
+            body.contains("Owner of the token not found") ||
+            body.contains("Invalid authorization token") ||
+            body.contains("No database session found") ||
+            (body.contains("Token ") && body.contains(" not found"))
     }
 
     /*---------------------------------------------------------------------
@@ -549,8 +583,11 @@ class DatabaseClient(
      * verifies the password against its user table first) can use
      * [registerUser] to create the missing credential and retry.
      */
-    @Throws(DatabaseDaemonException::class)
-    fun loginDetailed(userName: String, password: String): DaemonLoginInfo = runBlocking {
+    private val authMutex = Mutex()
+    @Volatile private var loginUsername: String? = null
+    @Volatile private var loginPassword: String? = null
+
+    private suspend fun loginRaw(userName: String, password: String): DaemonLoginInfo {
         val response = post("/instance/login", mapOf(
             "username" to userName,
             "password" to password
@@ -564,12 +601,20 @@ class DatabaseClient(
         val token = body["token"] as? String
             ?: throw DatabaseDaemonException(HttpStatusCode.InternalServerError, "Failed to get token")
         this@DatabaseClient.token = token
-        DaemonLoginInfo(
+        return DaemonLoginInfo(
             token = token,
             username = body["username"] as? String ?: userName,
             isAdmin = body["isAdmin"] as? Boolean ?: false,
             bootstrapped = body["bootstrapped"] as? Boolean ?: false,
         )
+    }
+
+    @Throws(DatabaseDaemonException::class)
+    fun loginDetailed(userName: String, password: String): DaemonLoginInfo = runBlocking {
+        val info = loginRaw(userName, password)
+        loginUsername = userName
+        loginPassword = password
+        info
     }
 
     /**
@@ -690,8 +735,12 @@ class DatabaseClient(
      * @return the plaintext secret; it is returned exactly once by the daemon.
      */
     @Throws(DatabaseDaemonException::class)
-    fun grantWorkerCredential(label: String = "worker"): String = runBlocking {
-        val response = post("/instance/worker-grant", mapOf("label" to label)).let {
+    fun grantWorkerCredential(label: String = "worker", ttlSeconds: Long? = null): String = runBlocking {
+        val payload = buildMap<String, Any> {
+            put("label", label)
+            ttlSeconds?.let { put("ttlSeconds", it) }
+        }
+        val response = post("/instance/worker-grant", payload).let {
             if (it.first == HttpStatusCode.OK)
                 it.second
             else

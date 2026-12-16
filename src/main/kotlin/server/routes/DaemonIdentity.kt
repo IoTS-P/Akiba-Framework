@@ -221,7 +221,14 @@ fun establishDaemonIdentity(
         client.loginDetailed(username, password)
     }
 
-    val secret = client.grantWorkerCredential("server-session")
+    // Web sessions outlive the daemon's 12 h default (a browser stays signed in across
+    // days). When the derived secret expired overnight, every daemon call failed with
+    // "Get session failed: null" and resident workers were locked out as well. Ask for
+    // the daemon's maximum lifetime instead.
+    val secret = client.grantWorkerCredential(
+        "server-session",
+        ttlSeconds = DatabaseClient.MAX_DERIVED_CREDENTIAL_TTL_SECONDS,
+    )
 
     // Resolve which instances this user owns, so instance-scoped routes can find
     // the identity to authenticate with later on.
