@@ -206,7 +206,22 @@ class DatabaseClient(
         // Sign in again with the credentials this client already used, once.
         val refreshed = authMutex.withLock {
             if (token != usedToken) true
-            else runCatching { loginRaw(user, pass) }.onFailure {
+            else runCatching {
+                loginRaw(user, pass)
+                // A fresh login token is not attached to an instance; re-attach it before
+                // retrying, or the retry fails with "No database session found".
+                val instance = loginInstanceName
+                if (instance != null) {
+                    val attached = postOnce(
+                        "/instance/connect",
+                        mapOf("instanceName" to instance),
+                        putToken = true,
+                    )
+                    if (attached.first != HttpStatusCode.OK && attached.first != HttpStatusCode.Conflict) {
+                        throw failure(attached.first, attached.second)
+                    }
+                }
+            }.onFailure {
                 Log.current.warn("Database session refresh for '$user' failed: ${it.message}")
             }.isSuccess
         }
@@ -234,11 +249,15 @@ class DatabaseClient(
     private fun isSessionRejected(status: HttpStatusCode, body: String): Boolean {
         if (status == HttpStatusCode.Unauthorized) return true
         if (status != HttpStatusCode.BadRequest) return false
-        return body.contains("Get session failed") ||
-            body.contains("Owner of the token not found") ||
-            body.contains("Invalid authorization token") ||
-            body.contains("No database session found") ||
-            (body.contains("Token ") && body.contains(" not found"))
+        // The daemon puts "Get session failed: ..." in the HTTP status description, not the
+        // body (the body is empty), so checking only the body never matched and a resident
+        // worker's token silently expired after an idle hour.
+        val text = body + "\n" + status.description
+        return text.contains("Get session failed") ||
+            text.contains("Owner of the token not found") ||
+            text.contains("Invalid authorization token") ||
+            text.contains("No database session found") ||
+            (text.contains("Token ") && text.contains(" not found"))
     }
 
     /*---------------------------------------------------------------------
@@ -586,6 +605,8 @@ class DatabaseClient(
     private val authMutex = Mutex()
     @Volatile private var loginUsername: String? = null
     @Volatile private var loginPassword: String? = null
+    /** Instance this client is attached to; re-attached after a session refresh. */
+    @Volatile private var loginInstanceName: String? = null
 
     private suspend fun loginRaw(userName: String, password: String): DaemonLoginInfo {
         val response = post("/instance/login", mapOf(
@@ -797,6 +818,7 @@ class DatabaseClient(
         )).let {
             if (it.first != HttpStatusCode.OK)
                 throw failure(it.first, it.second)
+            loginInstanceName = instanceName
         }
     }
 
