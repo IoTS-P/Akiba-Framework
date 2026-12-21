@@ -586,6 +586,8 @@ object ProjectPrograms {
         val modified: Long,
         /** Filled by the index, not by the walk: reading it needs the program open. */
         val programId: String? = null,
+        /** Binary this program came from, when known. */
+        val binaryId: Long? = null,
     )
 
     /** Full tree of a project, folders first at every level. */

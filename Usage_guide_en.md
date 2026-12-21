@@ -270,8 +270,6 @@ During pipeline analysis, some data may not need to be saved to the database. Ak
 - `getTaskData(key: String?)`: Returns data for the given key. If key is empty, returns all data
 - `setTaskData(key: String, value: Any?)`: Sets data for the given key.
 
-If your task needs to access temporary data, it is recommended to use the annotation class `DataConsumer` to specify the required key and type. Conversely, if your task needs to provide data to other tasks, you can use the annotation class `DataProducer` to specify the key and type of data your task can provide.
-
 ### 3.3 Task-Specific Data
 
 If you need to run many tasks and don't want to mix data together in `global_data`, you can define task-specific data by using the annotation class `DatabaseColumn` to specify the key and type of data your task needs to define. That is to say, each task can have its own dedicated data table, and the structure can be completely customized.

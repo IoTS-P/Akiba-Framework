@@ -15,6 +15,7 @@ import org.iotsplab.akiba.data.database.AgentDatabaseClient
 import org.iotsplab.akiba.managers.ConfigManager
 import org.iotsplab.akiba.managers.ProgramManager
 import org.iotsplab.akiba.managers.ProgramWorkspace
+import org.iotsplab.akiba.managers.ProjectIndexPublisher
 import org.iotsplab.akiba.managers.ProjectPrograms
 import org.iotsplab.akiba.managers.WorkspaceManager
 import org.iotsplab.akiba.llm.agent.module.AgentModule
@@ -243,8 +244,33 @@ private suspend fun copyProgram(parent: AgentModule, args: Map<String, Any?>): S
         ProjectPrograms.renameEntry(project, projectsRoot(), result, requested)
         "${target.trim('/')}/$requested".trimStart('/')
     }
+    // The resident worker has no direct server DB connection, so ProjectIndex writes from
+    // ProjectPrograms are no-ops there. Hand the fresh tree (with the copy's identity) to the
+    // server now instead of leaving the copy invisible to programs() until the turn ends.
+    val identity = withContext(Dispatchers.IO) {
+        runCatching { ProjectPrograms.describeProgram(project, projectsRoot(), copied) }.getOrNull()
+    }
+    val indexed = withContext(Dispatchers.IO) {
+        runCatching {
+            val entries = ProjectPrograms.tree(project, projectsRoot()).map { entry ->
+                if (entry.path == copied) {
+                    entry.copy(programId = identity?.programId, binaryId = identity?.binaryId)
+                } else entry
+            }
+            ProjectIndexPublisher.publish(project, projectsRoot(), entries)
+        }.getOrDefault(false)
+    }
     return AkibaJson.mapper.writeValueAsString(
-        mapOf("success" to true, "project" to project, "from" to path, "to" to copied)
+        buildMap {
+            put("success", true)
+            put("project", project)
+            put("from", path)
+            put("to", copied)
+            identity?.programId?.let { put("programId", it) }
+            identity?.binaryId?.let { put("binaryId", it) }
+            put("indexed", indexed)
+            if (!indexed) put("warning", "copied, but the project index was not updated immediately")
+        }
     )
 }
 

@@ -2,13 +2,17 @@ package org.iotsplab.akiba.llm.tool.analysis
 
 import java.io.PrintWriter
 import java.io.StringWriter
+import java.nio.file.Files
+import java.nio.file.Path
 import java.util.HashSet
+import java.util.jar.JarFile
 import kotlin.system.measureTimeMillis
 import kotlinx.coroutines.runBlocking
 import org.iotsplab.akiba.llm.tool.core.Tool
 import org.iotsplab.akiba.llm.tool.core.ToolParameter
 import org.iotsplab.akiba.managers.WorkspaceManager
 import org.iotsplab.akiba.module.AkibaModule
+import org.iotsplab.akiba.module.ModuleJarManager
 import org.iotsplab.akiba.module.ModuleResults
 import org.iotsplab.akiba.module.RuntimeReport
 import org.iotsplab.akiba.utils.AkibaJson
@@ -37,6 +41,10 @@ fun RunModuleTool(parent: AkibaModule): Tool = Tool(
     description = buildString {
         appendLine("Run another analysis module and return its result.")
         appendLine("The module must be a fully-qualified class name of an AkibaModule subclass.")
+        appendLine("By default it is loaded from the installed module library. Pass `jarPath` (a")
+        appendLine("workspace-relative jar, e.g. modules/build/amod-MyModule-1.0.jar) to run a jar")
+        appendLine("built in the workspace without installing it first; className may be omitted then")
+        appendLine("and is read from the jar's Main-Class manifest.")
         appendLine("You can optionally pass a target binary ID to run the module on a different binary,")
         appendLine("and a JSON config snippet to configure the module.")
         appendLine("Use this to delegate specialized analysis tasks (e.g. decompilation, ")
@@ -45,8 +53,15 @@ fun RunModuleTool(parent: AkibaModule): Tool = Tool(
     parameters = listOf(
         ToolParameter(
             "className", "string",
-            "Fully-qualified class name of the AkibaModule to run, e.g. 'com.example.DecompileAgent'",
-            required = true
+            "Fully-qualified class name of the AkibaModule to run, e.g. 'com.example.DecompileAgent'. " +
+                "Optional when jarPath is given (defaults to the jar's Main-Class manifest).",
+            required = false
+        ),
+        ToolParameter(
+            "jarPath", "string",
+            "Optional workspace-relative module jar to run directly, e.g. " +
+                "'modules/build/amod-MyModule-1.0.jar'. Loads from this jar instead of the installed module library.",
+            required = false
         ),
         ToolParameter(
             "targetId", "integer",
@@ -72,15 +87,48 @@ fun RunModuleTool(parent: AkibaModule): Tool = Tool(
         )
     )
 ) { args ->
-    val className = args["className"] as? String
-        ?: return@Tool "Error: 'className' parameter is required"
+    val mapper = AkibaJson.mapper
+    fun failure(error: String, exceptionType: String? = null, traceback: String? = null): String =
+        mapper.writeValueAsString(buildMap {
+            put("success", false)
+            put("error", error)
+            if (exceptionType != null) put("exceptionType", exceptionType)
+            if (traceback != null) put("traceback", traceback)
+        })
+
+    val requestedClass = (args["className"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+    val requestedJar = (args["jarPath"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+    if (requestedClass == null && requestedJar == null) {
+        return@Tool "Error: 'className' parameter is required (or pass 'jarPath' for a workspace module jar)"
+    }
+
+    var workspaceJar: Path? = null
+    if (requestedJar != null) {
+        val root = parent.workspaceDir.normalize()
+        val candidate = root.resolve(requestedJar).normalize()
+        if (!candidate.startsWith(root)) {
+            return@Tool failure("'$requestedJar' is outside the workspace")
+        }
+        if (!Files.isRegularFile(candidate)) {
+            return@Tool failure("Module jar '$requestedJar' does not exist in the workspace")
+        }
+        if (!candidate.fileName.toString().lowercase().endsWith(".jar")) {
+            return@Tool failure("'$requestedJar' is not a .jar file")
+        }
+        workspaceJar = candidate
+    }
+    val className = requestedClass ?: run {
+        val main = runCatching {
+            JarFile(workspaceJar!!.toFile()).use { it.manifest?.mainAttributes?.getValue("Main-Class")?.trim() }
+        }.getOrNull()
+        main?.takeIf { it.isNotEmpty() }
+            ?: return@Tool failure("Could not read Main-Class from '$requestedJar'; pass className")
+    }
 
     val targetId = (args["targetId"] as? Number)?.toInt() ?: parent.id
     val configJson = args["configJson"] as? String
     val timeout = (args["timeout"] as? Number)?.toInt() ?: AkibaModule.DEFAULT_TIMEOUT
     val skipDbWrite = args["skipDbWrite"] as? Boolean ?: false
-
-    val mapper = AkibaJson.mapper
 
     try {
         var resultJson = ""
@@ -105,7 +153,8 @@ fun RunModuleTool(parent: AkibaModule): Tool = Tool(
                     configJson = configJson,
                     targetId = targetId,
                     timeout = timeout,
-                    skipDbWrite = skipDbWrite
+                    skipDbWrite = skipDbWrite,
+                    moduleJar = workspaceJar
                 )
 
                 val report = instance.runtimeReportView
@@ -136,10 +185,18 @@ fun RunModuleTool(parent: AkibaModule): Tool = Tool(
             }
         }
         resultJson
+    } catch (e: ModuleJarManager.ModuleDependencyException) {
+        mapper.writeValueAsString(mapOf(
+            "success" to false,
+            "error" to (e.message ?: "Module '$className' has dependency problems"),
+            "issues" to e.issues,
+            "exceptionType" to e.javaClass.name,
+        ))
     } catch (e: ClassNotFoundException) {
         mapper.writeValueAsString(mapOf(
             "success" to false,
-            "error" to "Module class '$className' not found. Ensure the module jar is in the modules/ directory.",
+            "error" to (e.message?.takeIf { it.isNotBlank() }
+                ?: "Module class '$className' not found. Ensure the module jar is in the modules/ directory or pass jarPath for a workspace jar."),
             "exceptionType" to e.javaClass.name,
             "traceback" to tracebackOf(e)
         ))

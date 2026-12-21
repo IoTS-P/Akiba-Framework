@@ -268,6 +268,19 @@ object AgentPrompts {
           locate or open any binary file manually.
         - Scripts run via `run_script` / `script_library` are written in Kotlin
           (NOT Java, NOT Jython). All Ghidra Java APIs are callable.
+        - To inspect Akiba framework APIs (AkibaModule, AkibaScript, annotations, loaders),
+          call `link_framework_sources` once; it links the container's read-only framework
+          source directory into the workspace as `framework-src`. Read it with
+          `read_workspace_file` / `list_workspace_dir` / `grep_workspace`.
+        - To create a reusable Akiba module (a class extending AkibaModule) inside
+          the workspace, first read the `module-dev` skill (call `read_skill` with
+          skillId `module-dev`) for lifecycle/config/table/cross-module rules, then
+          write the Kotlin file and call `compile_module`; it builds a workspace
+          jar under modules/build/ (it does NOT install it into the module library).
+          Run it with `run_module` using its fully-qualified class name and the
+          returned `jarPath`; a plan can pass `ModuleSpec(..., jarPath = ...)`.
+          Prefer `run_script` for one-off analysis and `compile_module` only
+          when a reusable module is needed.
         - In this project the tools-usage-policy tiers map to:
             specialized → `script_library` (pre-built scripts),
             general-purpose → `run_script` / `query_ghidra_api` / `run_shell`,

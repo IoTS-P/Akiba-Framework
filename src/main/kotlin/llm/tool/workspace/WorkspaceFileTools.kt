@@ -18,6 +18,7 @@ import org.iotsplab.akiba.llm.tool.core.ToolDedupStrategy
 import org.iotsplab.akiba.llm.tool.core.ToolParameter
 import org.iotsplab.akiba.llm.tool.core.detectWorkerServerPort
 import org.iotsplab.akiba.llm.tool.core.requestConfirmationViaHttp
+import org.iotsplab.akiba.managers.WorkspacePaths
 import org.iotsplab.akiba.module.AkibaModule
 import org.iotsplab.akiba.utils.AkibaJson
 
@@ -60,6 +61,7 @@ fun WorkspaceFileTools(parent: AkibaModule): List<Tool> = listOf(
     MoveWorkspaceFileTool(parent),
     DeleteWorkspaceFileTool(parent),
     GrepWorkspaceTool(parent),
+    LinkFrameworkSourcesTool(parent),
 )
 
 // ============================================================
@@ -88,7 +90,11 @@ private const val MAX_WRITE_CHARS = 1_000_000
  * @param relativePath    The relative path provided by the LLM.
  * @return The validated absolute [Path] within the workspace, or `null` if the path is invalid.
  */
-private fun resolveAndValidateWorkspacePath(parent: AkibaModule, relativePath: String): Path? {
+private fun resolveAndValidateWorkspacePath(
+    parent: AkibaModule,
+    relativePath: String,
+    allowFrameworkSources: Boolean = false,
+): Path? {
     if (relativePath.isBlank()) return null
     if (relativePath.contains('\u0000')) return null  // NUL byte injection
 
@@ -113,7 +119,10 @@ private fun resolveAndValidateWorkspacePath(parent: AkibaModule, relativePath: S
         try {
             val realPath = resolved.toRealPath()
             val realWorkspaceRoot = workspaceRoot.toRealPath()
-            if (!realPath.startsWith(realWorkspaceRoot) && !isLinkedBinary(parent, resolved, realPath)) return null
+            val frameworkSources = allowFrameworkSources &&
+                WorkspacePaths.isFrameworkSourcesPath(workspaceRoot, resolved)
+            if (!realPath.startsWith(realWorkspaceRoot) &&
+                !frameworkSources && !isLinkedBinary(parent, resolved, realPath)) return null
         } catch (e: Exception) {
             swallowedLog.warn("resolveAndValidateWorkspacePath: {}", e.message)
             return null
@@ -195,7 +204,8 @@ private fun resolvePathWithBoundary(parent: AkibaModule, rawPath: String): Resol
         try {
             val realPath = resolved.toRealPath()
             val realWorkspaceRoot = workspaceRoot.toRealPath()
-            inside = realPath.startsWith(realWorkspaceRoot)
+            inside = realPath.startsWith(realWorkspaceRoot) ||
+                WorkspacePaths.isFrameworkSourcesPath(workspaceRoot, resolved)
         } catch (e: Exception) {
             swallowedLog.warn("resolvePathWithBoundary: {}", e.message)
             return null
@@ -579,6 +589,15 @@ private fun WriteWorkspaceFileTool(parent: AkibaModule): Tool = Tool(
 
     val resolvedPath = resolved.path
 
+    // Framework sources are exposed read-only; the workspace file tools must not edit them.
+    if (WorkspacePaths.isFrameworkSourcesPath(parent.workspaceDir, resolvedPath)) {
+        return@Tool wsMapper.writeValueAsString(mapOf(
+            "success" to false,
+            "error" to "Path is inside the read-only framework sources: '$pathStr'.",
+            "path" to pathStr
+        ))
+    }
+
     // ---- Mode 3: local str_replace edit ----
     if (oldString != null) {
         if (oldString.isEmpty()) {
@@ -758,7 +777,7 @@ private fun ListWorkspaceDirTool(parent: AkibaModule): Tool = Tool(
     val pathStr = (args["path"] as? String)?.takeIf { it.isNotBlank() } ?: "."
     val recursive = args["recursive"] as? Boolean ?: false
 
-    val resolvedPath = resolveAndValidateWorkspacePath(parent, pathStr)
+    val resolvedPath = resolveAndValidateWorkspacePath(parent, pathStr, allowFrameworkSources = true)
         ?: return@Tool wsMapper.writeValueAsString(mapOf(
             "success" to false,
             "error" to "Invalid or unsafe path: '$pathStr'. Only relative paths within the workspace are allowed.",

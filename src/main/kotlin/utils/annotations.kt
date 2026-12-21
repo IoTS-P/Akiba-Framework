@@ -75,22 +75,6 @@ annotation class RequireProperty<T>(val propertyName: String, val optional: Bool
 annotation class RequireDependency(val dependencies: Array<String>)
 
 /**
- * DataProducer: To point out that this task will set some data to the coroutine context for THIS program
- */
-@Target(AnnotationTarget.CLASS)
-@Retention(AnnotationRetention.RUNTIME)
-@Repeatable
-annotation class DataProducer<T>(val propertyName: String)
-
-/**
- * DataConsumer: To point out that this task will get some data from the coroutine context for THIS program
- */
-@Target(AnnotationTarget.CLASS)
-@Retention(AnnotationRetention.RUNTIME)
-@Repeatable
-annotation class DataConsumer<T>(val propertyName: String)
-
-/**
  * PureDependency: Any subclass of `AutoProcess` with this annotation will skip its process, which means that
  * this class can only import something dynamically for other tasks to use
  */

@@ -44,6 +44,8 @@ data class ProjectIndexEntryDto(
     val folder: Boolean,
     val size: Long = 0,
     val modified: Long = 0,
+    val programId: String? = null,
+    val binaryId: Long? = null,
 )
 
 /** The tree a worker hands over for indexing. */
@@ -137,6 +139,7 @@ fun Route.workerTurnRoutes(broker: TurnBroker = ProjectWorkers.broker) {
                     org.iotsplab.akiba.managers.ProjectPrograms.Entry(
                         path = e.path, name = e.name, folder = e.folder,
                         size = e.size, modified = e.modified,
+                        programId = e.programId, binaryId = e.binaryId,
                     )
                 },
             )

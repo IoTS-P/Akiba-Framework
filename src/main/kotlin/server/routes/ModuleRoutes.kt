@@ -32,6 +32,7 @@ fun Route.moduleRoutes() {
         val username = call.currentUsernameOrDefault()
         val tmp = Files.createTempFile("akiba-module-upload-", ".jar")
         var gotFile = false
+        var uploadFileName: String? = null
         try {
             call.receiveMultipart().forEachPart { part ->
                 when (part) {
@@ -45,6 +46,7 @@ fun Route.moduleRoutes() {
                             part.dispose()
                             throw IllegalArgumentException("Module upload must be a .jar file")
                         }
+                        uploadFileName = name
                         part.streamProvider().use { input ->
                             Files.newOutputStream(tmp).use { output -> input.copyTo(output) }
                         }
@@ -58,7 +60,7 @@ fun Route.moduleRoutes() {
                 call.respond(HttpStatusCode.BadRequest, mapOf("error" to "No jar file uploaded"))
                 return@post
             }
-            val entry = ModuleJarManager.installModuleJar(username, tmp)
+            val entry = ModuleJarManager.installModuleJar(username, tmp, uploadFileName)
             call.respond(mapOf("message" to "Module installed", "module" to entry))
         } catch (e: IllegalArgumentException) {
             call.respond(HttpStatusCode.BadRequest, mapOf("error" to (e.message ?: e.javaClass.simpleName)))

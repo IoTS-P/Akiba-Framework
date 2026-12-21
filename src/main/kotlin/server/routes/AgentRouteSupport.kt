@@ -595,6 +595,9 @@ internal object ResidentWorkers {
             val env = pb.environment()
             env.putAll(workerConfig.environment)
             env["AKIBA_PROJECT_WORKERS"] = "1"
+            // Marks this JVM as an interactive worker: without it ProgramManager applies the
+            // batch skip-list, and a program whose log dir already exists is skipped silently.
+            env["AKIBA_MANUAL_AGENT"] = "1"
             env["AKIBA_MANUAL_AGENT_SERVER_PORT"] = serverPort.toString()
             env["AKIBA_MANUAL_AGENT_INSTANCE"] = instance
             env["AKIBA_MANUAL_AGENT_PROJECT_NAME"] = project

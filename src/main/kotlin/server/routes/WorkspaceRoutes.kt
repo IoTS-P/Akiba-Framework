@@ -18,8 +18,11 @@ import io.ktor.utils.io.jvm.javaio.toInputStream
 import org.iotsplab.akiba.data.database.AgentDatabaseClient
 import org.iotsplab.akiba.managers.ConfigManager
 import org.iotsplab.akiba.managers.WorkspacePaths
+import org.iotsplab.akiba.module.ModuleJarManager
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -54,6 +57,7 @@ internal fun Route.workspaceRoutes(daemonHost: String, daemonPort: Int) {
     get("/agent/sessions/{id}/workspace/file") { call.readFile(daemonHost, daemonPort) }
     put("/agent/sessions/{id}/workspace/file") { call.writeFile(daemonHost, daemonPort) }
     post("/agent/sessions/{id}/workspace/upload") { call.upload(daemonHost, daemonPort) }
+    post("/agent/sessions/{id}/workspace/load-module") { call.loadModule(daemonHost, daemonPort) }
     delete("/agent/sessions/{id}/workspace/entry") { call.deleteEntry(daemonHost, daemonPort) }
     get("/agent/sessions/{id}/workspace/download") { call.download(daemonHost, daemonPort) }
 
@@ -62,6 +66,7 @@ internal fun Route.workspaceRoutes(daemonHost: String, daemonPort: Int) {
     get("/skills/{skillId}/workspace/file") { call.readFile(daemonHost, daemonPort) }
     put("/skills/{skillId}/workspace/file") { call.writeFile(daemonHost, daemonPort) }
     post("/skills/{skillId}/workspace/upload") { call.upload(daemonHost, daemonPort) }
+    post("/skills/{skillId}/workspace/load-module") { call.loadModule(daemonHost, daemonPort) }
     delete("/skills/{skillId}/workspace/entry") { call.deleteEntry(daemonHost, daemonPort) }
     get("/skills/{skillId}/workspace/download") { call.download(daemonHost, daemonPort) }
 
@@ -70,6 +75,7 @@ internal fun Route.workspaceRoutes(daemonHost: String, daemonPort: Int) {
     get("/projects/{name}/workspace/file") { call.readFile(daemonHost, daemonPort) }
     put("/projects/{name}/workspace/file") { call.writeFile(daemonHost, daemonPort) }
     post("/projects/{name}/workspace/upload") { call.upload(daemonHost, daemonPort) }
+    post("/projects/{name}/workspace/load-module") { call.loadModule(daemonHost, daemonPort) }
     delete("/projects/{name}/workspace/entry") { call.deleteEntry(daemonHost, daemonPort) }
     get("/projects/{name}/workspace/download") { call.download(daemonHost, daemonPort) }
 }
@@ -78,7 +84,9 @@ internal fun Route.workspaceRoutes(daemonHost: String, daemonPort: Int) {
 
 private suspend fun ApplicationCall.tree(daemonHost: String, daemonPort: Int) {
     val root = scopeRoot(daemonHost, daemonPort) ?: return
-    val target = WorkspacePaths.resolveInside(root, request.queryParameters["path"].orEmpty())
+    val target = WorkspacePaths.resolveInside(
+        root, request.queryParameters["path"].orEmpty(), allowFrameworkSources = true
+    )
         ?: return respond(HttpStatusCode.BadRequest, mapOf("error" to "Path escapes the workspace"))
     if (!Files.exists(target)) return respond(HttpStatusCode.NotFound, mapOf("error" to "No such directory"))
 
@@ -106,13 +114,16 @@ private suspend fun ApplicationCall.makeDirectory(daemonHost: String, daemonPort
     if (isReservedRootTarget(root, target)) {
         return respond(HttpStatusCode.BadRequest, mapOf("error" to "'binary' is reserved by Akiba"))
     }
+    val existed = Files.exists(target)
     Files.createDirectories(target)
-    respond(mapOf("status" to "ok", "path" to relative(root, target)))
+    respond(mapOf("status" to "ok", "path" to relative(root, target), "created" to !existed))
 }
 
 private suspend fun ApplicationCall.readFile(daemonHost: String, daemonPort: Int) {
     val root = scopeRoot(daemonHost, daemonPort) ?: return
-    val target = WorkspacePaths.resolveInside(root, request.queryParameters["path"].orEmpty())
+    val target = WorkspacePaths.resolveInside(
+        root, request.queryParameters["path"].orEmpty(), allowFrameworkSources = true
+    )
         ?: return respond(HttpStatusCode.BadRequest, mapOf("error" to "Path escapes the workspace"))
     if (!Files.isRegularFile(target)) return respond(HttpStatusCode.NotFound, mapOf("error" to "No such file"))
 
@@ -176,22 +187,65 @@ private suspend fun ApplicationCall.upload(daemonHost: String, daemonPort: Int) 
 
     val saved = mutableListOf<String>()
     receiveMultipart().forEachPart { part ->
-        if (part is PartData.FileItem) {
-            val name = part.originalFileName?.substringAfterLast('/')?.substringAfterLast('\\')
-            val reserved = name != null && WorkspacePaths.isReservedName(name) &&
-                dir.normalize() == root.normalize()
-            if (!name.isNullOrBlank() && !reserved) {
-                val dest = WorkspacePaths.resolveInside(root, relative(root, dir.resolve(name)))
-                if (dest != null) {
-                    Files.createDirectories(dest.parent)
-                    Files.newOutputStream(dest).use { out -> part.provider().toInputStream().copyTo(out) }
-                    saved += relative(root, dest)
+        try {
+            if (part is PartData.FileItem) {
+                val name = part.originalFileName?.substringAfterLast('/')?.substringAfterLast('\\')
+                val reserved = name != null && WorkspacePaths.isReservedName(name) &&
+                    dir.normalize() == root.normalize()
+                if (!name.isNullOrBlank() && !reserved) {
+                    val dest = WorkspacePaths.resolveInside(root, relative(root, dir.resolve(name)))
+                    if (dest != null) {
+                        Files.createDirectories(dest.parent)
+                        // Write beside the target and move only after the whole body arrived:
+                        // a cancelled upload drops its temp file instead of leaving a truncated
+                        // file under the requested name.
+                        val temp = Files.createTempFile(dest.parent, ".akiba-upload-", ".tmp")
+                        try {
+                            Files.newOutputStream(temp).use { out ->
+                                part.provider().toInputStream().copyTo(out)
+                            }
+                            try {
+                                Files.move(
+                                    temp, dest,
+                                    StandardCopyOption.REPLACE_EXISTING,
+                                    StandardCopyOption.ATOMIC_MOVE,
+                                )
+                            } catch (_: AtomicMoveNotSupportedException) {
+                                Files.move(temp, dest, StandardCopyOption.REPLACE_EXISTING)
+                            }
+                            saved += relative(root, dest)
+                        } catch (e: Throwable) {
+                            runCatching { Files.deleteIfExists(temp) }
+                            throw e
+                        }
+                    }
                 }
             }
+        } finally {
+            part.dispose()
         }
-        part.dispose()
     }
     respond(mapOf("status" to "ok", "files" to saved))
+}
+
+private suspend fun ApplicationCall.loadModule(daemonHost: String, daemonPort: Int) {
+    val root = scopeRoot(daemonHost, daemonPort) ?: return
+    val target = WorkspacePaths.resolveInside(root, request.queryParameters["path"].orEmpty())
+        ?: return respond(HttpStatusCode.BadRequest, mapOf("error" to "Path escapes the workspace"))
+    if (!Files.isRegularFile(target)) {
+        return respond(HttpStatusCode.NotFound, mapOf("error" to "No such file"))
+    }
+    if (!target.fileName.toString().lowercase().endsWith(".jar")) {
+        return respond(HttpStatusCode.BadRequest, mapOf("error" to "Only .jar files can be loaded into the module library"))
+    }
+    try {
+        val entry = ModuleJarManager.installModuleJar(currentUsernameOrDefault(), target)
+        respond(mapOf("message" to "Module loaded", "module" to entry))
+    } catch (e: IllegalArgumentException) {
+        respond(HttpStatusCode.BadRequest, mapOf("error" to (e.message ?: e.javaClass.simpleName)))
+    } catch (e: Exception) {
+        respond(HttpStatusCode.InternalServerError, mapOf("error" to (e.message ?: e.javaClass.simpleName)))
+    }
 }
 
 private suspend fun ApplicationCall.deleteEntry(daemonHost: String, daemonPort: Int) {
@@ -214,7 +268,9 @@ private suspend fun ApplicationCall.deleteEntry(daemonHost: String, daemonPort: 
 
 private suspend fun ApplicationCall.download(daemonHost: String, daemonPort: Int) {
     val root = scopeRoot(daemonHost, daemonPort) ?: return
-    val target = WorkspacePaths.resolveInside(root, request.queryParameters["path"].orEmpty())
+    val target = WorkspacePaths.resolveInside(
+        root, request.queryParameters["path"].orEmpty(), allowFrameworkSources = true
+    )
         ?: return respond(HttpStatusCode.BadRequest, mapOf("error" to "Path escapes the workspace"))
     if (!Files.exists(target)) return respond(HttpStatusCode.NotFound, mapOf("error" to "No such path"))
 

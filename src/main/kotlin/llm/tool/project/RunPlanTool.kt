@@ -140,9 +140,13 @@ fun RunPlanTool(parent: AgentModule): Tool = Tool(
         ?: return@Tool "Error: this process has no loaded main configuration, so a plan cannot be launched."
     // The plan runs in another JVM and opens its projects through Ghidra's project lock. While
     // this conversation has a program open, this JVM holds that project exclusively, so the
-    // runner would fail with "Unable to lock project". Hand the project over for the run and
-    // take it back when the runner exits (the program is reopened, so tools keep working).
-    val handedOver = releaseWorkerProject(parent)
+    // runner would fail with "Unable to lock project". A foreground call hands the project over
+    // for the run and takes it back when the runner exits. A background call must NOT release
+    // it: the turn keeps using the open program while the background task is still starting,
+    // and clearing `parent.program` made concurrent program tools fail. The background runner
+    // waits for the project lock until the turn releases the project.
+    val isBackground = BackgroundTools.isInBackgroundTask()
+    val handedOver = if (isBackground) null else releaseWorkerProject(parent)
     val password = databasePassword()
 
     val command = mutableListOf(launcher.absolutePath, "-c", configFile.absolutePath)
@@ -157,10 +161,12 @@ fun RunPlanTool(parent: AgentModule): Tool = Tool(
         builder.environment().keys.removeAll { key ->
             key.startsWith("AKIBA_MANUAL_AGENT") || key == "AKIBA_PROJECT_WORKERS"
         }
+        // ModuleSpec.jarPath resolves relative paths against this conversation's workspace.
+        builder.environment()["AKIBA_PLAN_WORKSPACE_ROOT"] = workspaceRoot.toString()
         builder.start()
     } catch (e: Exception) {
         runCatching { Files.deleteIfExists(configFile.toPath()) }
-        if (!BackgroundTools.isInBackgroundTask()) restoreWorkerProject(parent, handedOver)
+        if (handedOver != null) restoreWorkerProject(parent, handedOver)
         return@Tool "Error: could not start the plan runner: ${e.message}"
     }
 
@@ -224,9 +230,9 @@ fun RunPlanTool(parent: AgentModule): Tool = Tool(
     reader.join(2000)
     runCatching { Files.deleteIfExists(configFile.toPath()) }
     val exit = if (interrupted) -1 else runCatching { process.exitValue() }.getOrDefault(-1)
-    // A background run outlives the turn: taking the project back here could leave it held
-    // while the worker is idle. The next turn reopens the program from the session instead.
-    if (!BackgroundTools.isInBackgroundTask()) restoreWorkerProject(parent, handedOver)
+    // A background run outlives the turn and never released this JVM's project in the first
+    // place; a foreground call takes the project back for the rest of the turn.
+    if (handedOver != null) restoreWorkerProject(parent, handedOver)
 
     val output = synchronized(captured) { captured.toString() }
     return@Tool buildString {

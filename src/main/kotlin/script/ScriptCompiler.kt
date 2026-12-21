@@ -112,23 +112,46 @@ object ScriptCompiler {
         source: String,
         className: String,
         additionalDependencies: List<URL> = emptyList()
+    ): CompiledScript = compileSources(
+        mapOf("$className.kt" to source),
+        className,
+        additionalDependencies,
+    )
+
+    /**
+     * Compile several Kotlin source files together. Keys are relative filenames written
+     * below one temporary directory; they become the filenames shown in diagnostics.
+     */
+    fun compileSources(
+        sources: Map<String, String>,
+        className: String,
+        additionalDependencies: List<URL> = emptyList()
     ): CompiledScript {
         if (!isKotlinAvailable()) {
             throw CompilationException("Kotlin compiler is not available. Cannot compile scripts.")
         }
-        return compileKotlin(source, className, additionalDependencies)
+        if (sources.isEmpty()) throw CompilationException("No Kotlin source files to compile")
+        return compileKotlin(sources, className, additionalDependencies)
     }
 
     private fun compileKotlin(
-        source: String,
+        sources: Map<String, String>,
         className: String,
         additionalDependencies: List<URL>
     ): CompiledScript {
         val tempDir = Files.createTempDirectory("akiba_script")
         try {
-            // Write source file
-            val sourceFile = tempDir.resolve("$className.kt")
-            Files.writeString(sourceFile, source)
+            // Write every source file into its relative place under the temp directory.
+            val sourceFiles = sources.entries.map { (relative, source) ->
+                val clean = relative.replace('\\', '/').trimStart('/')
+                require(clean.isNotEmpty() && !clean.split('/').any { it == ".." }) {
+                    "Invalid source filename '$relative'"
+                }
+                val file = tempDir.resolve(clean)
+                Files.createDirectories(file.parent)
+                Files.writeString(file, source)
+                file.toAbsolutePath().toString()
+            }
 
             // Build classpath
             val classPath = getClassPathUrls(additionalDependencies)
@@ -136,7 +159,7 @@ object ScriptCompiler {
                 "-Xjdk-release=17",
                 "-cp", classPath.joinToString(File.pathSeparator),
                 "-d", tempDir.toAbsolutePath().toString(),
-                sourceFile.toAbsolutePath().toString()
+                *sourceFiles.toTypedArray()
             )
 
             val (ok, diagnostics) = invokeKotlinCompiler(args)

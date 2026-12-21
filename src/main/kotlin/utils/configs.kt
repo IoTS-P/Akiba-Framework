@@ -295,7 +295,11 @@ object ProcedureArgumentsDeserializer: JsonDeserializer<ProcedureArguments>() {
     }
 
     @Throws(ClassNotFoundException::class)
-    fun addJar(className: String, jarNeeded: MutableSet<URL> = mutableSetOf()) {
+    fun addJar(
+        className: String,
+        jarNeeded: MutableSet<URL> = mutableSetOf(),
+        requiredBy: String? = null,
+    ) {
         val resolvedClassName = canonicalModuleClassName(className)
         try {
             Class.forName(resolvedClassName)
@@ -303,10 +307,17 @@ object ProcedureArgumentsDeserializer: JsonDeserializer<ProcedureArguments>() {
         } catch (_: ClassNotFoundException) {}
 
         // Find in /modules to see if there is a jar file
+        fun notFound(): ClassNotFoundException = if (requiredBy != null) {
+            ClassNotFoundException(
+                "Module '$requiredBy' requires dependency module '$resolvedClassName', " +
+                    "but it is not installed under modules/"
+            )
+        } else {
+            ClassNotFoundException("Module not found: $resolvedClassName")
+        }
         val modulePath = allModules[resolvedClassName]?.let {
-            if (it.isRegularFile()) it.toFile()
-            else throw ClassNotFoundException("Module not found: $resolvedClassName")
-        } ?: throw ClassNotFoundException("Module not found: $resolvedClassName")
+            if (it.isRegularFile()) it.toFile() else throw notFound()
+        } ?: throw notFound()
 
         if (jarNeeded.contains(modulePath.toURI().toURL()))
             return
@@ -316,10 +327,23 @@ object ProcedureArgumentsDeserializer: JsonDeserializer<ProcedureArguments>() {
 
         if (AkibaModule::class.java.isAssignableFrom(mainClass)) {
             globalLogger.info("Got: ${modulePath.name}")
-            // If there are dependencies, load them
+            // If there are dependencies, load them and report every missing one with its parent.
+            val missing = mutableListOf<String>()
             getRequireModules(mainClass).forEach { dep ->
                 try { Class.forName(dep) }
-                catch (_: ClassNotFoundException) { addJar(dep, jarNeeded) }
+                catch (_: ClassNotFoundException) {
+                    try { addJar(dep, jarNeeded, requiredBy = resolvedClassName) }
+                    catch (e: ClassNotFoundException) {
+                        missing += (e.message ?: "module $dep is not installed")
+                    }
+                }
+            }
+            if (missing.isNotEmpty()) {
+                throw ClassNotFoundException(
+                    "Module '$resolvedClassName' is missing dependency module(s): " +
+                        missing.joinToString("; ") +
+                        ". Install the required module jar(s) under modules/ and try again."
+                )
             }
             globalLogger.info("Found Jar file needed to be loaded: ${modulePath.name}")
             jarNeeded.add(modulePath.toURI().toURL())
@@ -331,6 +355,23 @@ object ProcedureArgumentsDeserializer: JsonDeserializer<ProcedureArguments>() {
     private fun getRequireModules(clazz: Class<*>): List<String> {
         return clazz.classLoader.getResourceAsStream("META-INF/module-deps")
             ?.bufferedReader() ?.readLines() ?: listOf()
+    }
+
+    /** Dependency main classes declared by a jar's `META-INF/module-deps`. */
+    fun moduleDependencies(jarPath: Path): List<String> = runCatching {
+        moduleDependencyNames(jarPath)
+    }.getOrDefault(emptyList())
+
+    /** Direct dependency modules declared by a jar that are not available to this process. */
+    fun missingModuleDependencies(jarPath: Path): List<String> {
+        val deps = moduleDependencies(jarPath)
+        if (deps.isEmpty()) return emptyList()
+        peekAllModules()
+        return deps.filter { dep ->
+            !isOnParentClasspath(dep) &&
+                !jarContainsModuleClass(jarPath, dep) &&
+                findInstalledModuleJar(dep) == null
+        }
     }
 
     @Throws(ClassNotFoundException::class)
@@ -349,9 +390,146 @@ object ProcedureArgumentsDeserializer: JsonDeserializer<ProcedureArguments>() {
         return resolvedClassName
     }
 
+    /**
+     * Replace a module's jar and rebuild the dynamic loader so the next
+     * [ensureModuleLoaded] loads the new bytecode instead of the cached class.
+     *
+     * Any previously loaded jar declaring the same `Main-Class` is dropped from
+     * [jarLoaded] before the new URL is added; otherwise the old URL could win
+     * class resolution in the rebuilt loader.
+     */
+    @Synchronized
+    fun reloadModule(className: String, jarPath: Path) {
+        val jar = jarPath.toAbsolutePath().normalize()
+        val stale = jarLoaded.filter { url ->
+            runCatching {
+                val file = File(url.toURI())
+                if (!file.isFile) true else JarFile(file).use { jarFile ->
+                    jarFile.manifest?.mainAttributes?.getValue("Main-Class") == className
+                }
+            }.getOrDefault(false)
+        }.toSet()
+        jarLoaded.removeAll(stale)
+        jarLoaded.add(jar.toUri().toURL())
+        allModules[className] = jar
+        // A fresh loader reads the overwritten jar lazily; no need to eagerly load
+        // every class of every module just to pick up one rebuilt module.
+        loader = URLClassLoader(jarLoaded.toTypedArray())
+    }
+
+    /**
+     * Load a module class from a jar that is not installed in the module library,
+     * such as a jar built in the workspace by `compile_module`.
+     *
+     * The jar and its `META-INF/module-deps` dependencies are loaded by a fresh
+     * [URLClassLoader], so a rebuilt workspace jar takes effect on the next run
+     * without touching the module library or its cached loader.
+     */
+    @Throws(ClassNotFoundException::class)
+    fun ensureModuleLoadedFromJar(jarPath: Path, className: String? = null): Class<*> {
+        val requestedJar = jarPath.toAbsolutePath().normalize()
+        if (!requestedJar.toFile().isFile) {
+            throw ClassNotFoundException("Module jar not found: $requestedJar")
+        }
+        val mainClassName = className?.trim()?.takeIf { it.isNotEmpty() }
+            ?: manifestMainClass(requestedJar)
+            ?: throw ClassNotFoundException("Module jar '$requestedJar' has no Main-Class; pass className")
+
+        // A workspace jar is rejected on the same dependency analysis as library modules.
+        org.iotsplab.akiba.module.ModuleJarManager.requireRunnable(mainClassName, requestedJar)
+
+        val urls = LinkedHashSet<URL>()
+        val seen = LinkedHashSet<Path>()
+        val missing = LinkedHashSet<String>()
+        fun addJar(jar: Path) {
+            val normalized = jar.toAbsolutePath().normalize()
+            if (!seen.add(normalized)) return
+            if (!normalized.toFile().isFile) {
+                missing += normalized.toString()
+                return
+            }
+            urls += normalized.toUri().toURL()
+            val owner = runCatching { manifestMainClass(normalized) }.getOrNull()
+                ?: normalized.fileName.toString()
+            for (dep in moduleDependencyNames(normalized)) {
+                if (isOnParentClasspath(dep) || jarContainsModuleClass(normalized, dep)) continue
+                val depJar = findInstalledModuleJar(dep)
+                if (depJar == null) missing += "$dep (required by $owner)" else addJar(depJar)
+            }
+        }
+
+        addJar(requestedJar)
+        if (missing.isNotEmpty()) {
+            throw ClassNotFoundException(
+                "Module '$mainClassName' is missing dependency module(s): ${missing.joinToString("; ")}. " +
+                    "Install the required module jar(s) under modules/ and try again."
+            )
+        }
+        // A workspace jar compiled against installed modules has no Gradle-generated
+        // META-INF/module-deps; expose all installed module jars after it so those
+        // compile-time imports resolve at runtime too. The requested jar stays first.
+        allModules.values.forEach { jar ->
+            val normalized = jar.toAbsolutePath().normalize()
+            if (normalized.toFile().isFile && seen.add(normalized)) {
+                urls += normalized.toUri().toURL()
+            }
+        }
+
+        val loader = URLClassLoader(urls.toTypedArray(), AkibaModule::class.java.classLoader)
+        val clazz = try {
+            loader.loadClass(mainClassName)
+        } catch (e: ClassNotFoundException) {
+            throw ClassNotFoundException(
+                "Module class '$mainClassName' not found in ${requestedJar.fileName} or its dependencies", e
+            )
+        }
+        if (!AkibaModule::class.java.isAssignableFrom(clazz)) {
+            throw ClassNotFoundException(
+                "Module invalid: $mainClassName is not a subclass of `AkibaModule`")
+        }
+        return clazz
+    }
+
+    private fun manifestMainClass(jar: Path): String? =
+        JarFile(jar.toFile()).use { file ->
+            file.manifest?.mainAttributes?.getValue("Main-Class")?.trim()?.takeIf { it.isNotEmpty() }
+        }
+
+    private fun moduleDependencyNames(jar: Path): List<String> =
+        JarFile(jar.toFile()).use { file ->
+            val entry = file.getJarEntry("META-INF/module-deps") ?: return@use emptyList()
+            file.getInputStream(entry).bufferedReader().useLines { lines ->
+                lines.map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }.toList()
+            }
+        }
+
+    private fun jarContainsModuleClass(jar: Path, className: String): Boolean = runCatching {
+        JarFile(jar.toFile()).use { file ->
+            file.getJarEntry(className.replace('.', '/') + ".class") != null
+        }
+    }.getOrDefault(false)
+
+    private fun isOnParentClasspath(className: String): Boolean = runCatching {
+        Class.forName(className, false, AkibaModule::class.java.classLoader)
+        true
+    }.getOrDefault(false)
+
+    private fun findInstalledModuleJar(className: String): Path? {
+        allModules[className]?.takeIf { it.toFile().isFile }?.let { return it }
+        peekAllModules()
+        allModules[className]?.takeIf { it.toFile().isFile }?.let { return it }
+        return allModules.entries
+            .filter { it.key.substringAfterLast('.') == className.substringAfterLast('.') }
+            .map { it.value }
+            .singleOrNull()
+            ?.takeIf { it.toFile().isFile }
+    }
+
     @Throws(ClassNotFoundException::class)
     @Synchronized
     fun ensureModuleLoaded(className: String): Class<*> {
+        // Broken dependency graphs are rejected before the dynamic loader touches the jar.
+        org.iotsplab.akiba.module.ModuleJarManager.requireRunnable(className)
         val loadedBefore = jarLoaded.toSet()
         val resolvedClassName = resolveModule(className)
         val shouldRebuildLoader = !isLoaderInitialized() || loadedBefore != jarLoaded

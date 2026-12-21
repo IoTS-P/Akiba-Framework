@@ -19,6 +19,38 @@ import java.nio.file.Path
  */
 object WorkspacePaths {
 
+    /** Workspace-root symlink created by `link_framework_sources`. */
+    const val FRAMEWORK_SOURCES_LINK = "framework-src"
+
+    /**
+     * Directory holding the framework Kotlin sources inside the runtime.
+     *
+     * The default is `sources/` under the framework home; tests and local runs can
+     * point `AKIBA_FRAMEWORK_SOURCES_DIR` elsewhere.
+     */
+    fun frameworkSourcesDir(): Path {
+        val override = System.getenv("AKIBA_FRAMEWORK_SOURCES_DIR")?.trim()?.takeIf { it.isNotEmpty() }
+        return (override?.let { Path.of(it) } ?: Path.of("sources")).toAbsolutePath().normalize()
+    }
+
+    /**
+     * True when [path] is the workspace's framework-sources link or a path below it
+     * whose real target lives inside [frameworkSourcesDir].
+     */
+    fun isFrameworkSourcesPath(root: Path, path: Path): Boolean {
+        val base = root.normalize()
+        val link = base.resolve(FRAMEWORK_SOURCES_LINK).normalize()
+        val candidate = path.normalize()
+        if (!candidate.startsWith(link)) return false
+        val sourceRoot = frameworkSourcesDir()
+        val realSource = runCatching { sourceRoot.toRealPath() }.getOrNull() ?: return false
+        var probe: Path? = candidate
+        while (probe != null && !java.nio.file.Files.exists(probe)) probe = probe.parent
+        val existing = probe ?: return false
+        val real = runCatching { existing.toRealPath() }.getOrNull() ?: return false
+        return real.startsWith(realSource)
+    }
+
     /**
      * Names a workspace user may not create.
      *
@@ -102,7 +134,11 @@ object WorkspacePaths {
      * of it. The single allowed exception is a file named `binary`, which by design points at the
      * program's copy rather than the conversation's own files.
      */
-    fun resolveInside(root: Path, requested: String): Path? {
+    fun resolveInside(
+        root: Path,
+        requested: String,
+        allowFrameworkSources: Boolean = false,
+    ): Path? {
         val clean = requested.trim().removePrefix("/")
         if (clean.contains('\u0000')) return null
         if (clean.split('/', '\\').any { it == ".." }) return null
@@ -120,6 +156,9 @@ object WorkspacePaths {
         val real = runCatching { existing.toRealPath() }.getOrNull() ?: return null
         val realRoot = runCatching { base.toRealPath() }.getOrNull() ?: return null
         if (real.startsWith(realRoot)) return candidate
+
+        // Read-only framework sources are exposed through a workspace symlink.
+        if (allowFrameworkSources && isFrameworkSourcesPath(base, candidate)) return candidate
 
         // The one permitted exception: the link to the program's binary, asked for by name.
         val allowed = existing == candidate && candidate.fileName?.toString() == "binary"

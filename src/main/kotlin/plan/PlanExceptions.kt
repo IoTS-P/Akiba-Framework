@@ -27,8 +27,11 @@ class BinaryQueryException(val sql: String, cause: Throwable, step: Int? = null)
     PlanException("Binary query failed: ${cause.message}", step, cause)
 
 /** A verb referenced a program the plan cannot resolve. */
-class ProgramMissingException(val programId: String, step: Int? = null) :
-    PlanException("Program '$programId' is not in the index any more", step)
+class ProgramMissingException(
+    val programId: String,
+    step: Int? = null,
+    message: String? = null,
+) : PlanException(message ?: "Program '$programId' is not in the index any more", step)
 
 /** The read-only query behind `programs.filter(sql)` failed. */
 class PlanQueryException(val sql: String, cause: Throwable, step: Int? = null) :

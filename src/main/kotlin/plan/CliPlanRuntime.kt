@@ -57,7 +57,24 @@ class CliPlanRuntime(
         // The manager's flag is `createNew`, and true *refuses* a project that is already
         // on disk. Plans want the other branch in every case — open it when it is there,
         // create it when it is not — and the existence checks above decide the rest.
-        WorkspaceManager.openOrCreateInteractiveProject(name, false, projectsRoot)
+        // Wait for a project lock held by a running worker turn, so a background plan
+        // started from that turn can begin as soon as the turn releases the project.
+        val waitMs = 300_000L
+        val deadline = System.currentTimeMillis() + waitMs
+        var announced = false
+        while (true) {
+            try {
+                WorkspaceManager.openOrCreateInteractiveProject(name, false, projectsRoot)
+                break
+            } catch (e: Exception) {
+                if (!isProjectLockFailure(e) || System.currentTimeMillis() >= deadline) throw e
+                if (!announced) {
+                    println("project '$name' is locked by another process; waiting for it (up to ${waitMs / 1000}s)")
+                    announced = true
+                }
+                Thread.sleep(500)
+            }
+        }
         // Nothing else in a plan needs the handle, and holding it blocks the browser.
         WorkspaceManager.releaseActiveProject()
     }
@@ -70,7 +87,7 @@ class CliPlanRuntime(
      * is open) would otherwise fail immediately with "Unable to lock project". A lock that
      * does not clear within [waitMs] is a real conflict and is rethrown.
      */
-    private fun openForRun(name: String, waitMs: Long = 60_000): ghidra.base.project.GhidraProject {
+    private fun openForRun(name: String, waitMs: Long = 300_000): ghidra.base.project.GhidraProject {
         val deadline = System.currentTimeMillis() + waitMs
         var announced = false
         while (true) {
@@ -279,6 +296,13 @@ class CliPlanRuntime(
         specFor: (ProgramHandle) -> ModuleSpec,
     ): Map<String, ModuleRun> {
         WorkspaceManager.initializeGhidra()
+        // Reject broken modules before opening a project or running the first program.
+        val checkedSpecs = mutableSetOf<String>()
+        programs.forEach { handle ->
+            val spec = specFor(handle)
+            val key = "${spec.className}|${spec.jarPath.orEmpty()}"
+            if (checkedSpecs.add(key)) ensureSpecRunnable(spec)
+        }
         val runs = LinkedHashMap<String, ModuleRun>()
         // One open per project, not one per program: opening and releasing a project with
         // thousands of programs in it is the expensive part of running a module over them.
@@ -362,12 +386,38 @@ class CliPlanRuntime(
         )
     }
 
+    private fun resolvePlanJar(raw: String): Path {
+        val workspace = System.getenv("AKIBA_PLAN_WORKSPACE_ROOT")
+            ?.takeIf { it.isNotBlank() }?.let { Path.of(it).toAbsolutePath().normalize() }
+        val input = Path.of(raw)
+        val resolved = if (input.isAbsolute) input.normalize()
+            else (workspace ?: Path.of("").toAbsolutePath()).resolve(input).normalize()
+        if (workspace != null && !resolved.startsWith(workspace)) {
+            throw PlanException("Module jar '$raw' is outside the workspace")
+        }
+        return resolved
+    }
+
+    /** Reject a module with dependency issues before any program is opened. */
+    private fun ensureSpecRunnable(spec: ModuleSpec) {
+        val jar = spec.jarPath?.takeIf { it.isNotBlank() }?.let(::resolvePlanJar)
+        try {
+            org.iotsplab.akiba.module.ModuleJarManager.requireRunnable(spec.className, jar)
+        } catch (e: org.iotsplab.akiba.module.ModuleJarManager.ModuleDependencyException) {
+            throw PlanException(e.message ?: "Module '${spec.className}' has dependency problems")
+        }
+    }
+
     /**
      * Builds a module the way its jar declares it. The five-argument shape is what every
      * module in this repository uses; the two-argument one is the minimal form.
      */
     private fun instantiate(spec: ModuleSpec, program: Program): AkibaModule {
-        val clazz = ProcedureArgumentsDeserializer.ensureModuleLoaded(spec.className)
+        val clazz = if (!spec.jarPath.isNullOrBlank()) {
+            ProcedureArgumentsDeserializer.ensureModuleLoadedFromJar(resolvePlanJar(spec.jarPath), spec.className)
+        } else {
+            ProcedureArgumentsDeserializer.ensureModuleLoaded(spec.className)
+        }
         val shapes = listOf(
             arrayOf<Class<*>>(Int::class.javaPrimitiveType!!, Program::class.java,
                 Level::class.java, Level::class.java, String::class.java),

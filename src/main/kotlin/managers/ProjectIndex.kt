@@ -397,8 +397,9 @@ object ProjectIndex {
                         stmt.setBoolean(4, entry.folder)
                         stmt.setLong(5, entry.size)
                         stmt.setString(6, entry.programId ?: known[entry.path])
-                        // The walk cannot read program metadata, so a known id wins over nothing.
-                        stmt.setObject(7, knownBinary[entry.path])
+                        // The walk cannot read program metadata, so an explicit value or
+                        // a previous known id is kept.
+                        stmt.setObject(7, entry.binaryId ?: knownBinary[entry.path])
                         stmt.addBatch()
                     }
                     stmt.executeBatch()

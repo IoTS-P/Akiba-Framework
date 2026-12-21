@@ -515,6 +515,9 @@ abstract class AkibaModule (
      *                     data updates). Useful when the caller only needs the result through
      *                     [runtimeReportView] and does not want database side-effects.
      *                     Defaults to `false`.
+     * @param moduleJar  Optional jar to load the module from instead of the installed
+     *                   module library, e.g. a workspace build from `compile_module`.
+     *                   Dependencies declared by the jar are resolved from installed modules.
      * @return The newly created [AkibaModule] instance after it has finished running. Inspect
      *         [AkibaModule.failureSign] to determine whether the call succeeded, and read
      *         [AkibaModule.runtimeReportView] to observe the child's runtime side-effects
@@ -537,14 +540,20 @@ abstract class AkibaModule (
         fileLogLevel: Level = Level.INFO,
         tableName: String? = null,
         skipDbWrite: Boolean = false,
+        moduleJar: Path? = null,
     ): AkibaModule {
         val moduleCtx = coroutineContext[ModuleContext.Key]
             ?: createStandaloneModuleContext(targetId)
 
         // Resolve the target class. If it is not yet on the classpath, ProcedureArgumentsDeserializer
         // will locate the jar under modules/, rebuild the dynamic loader when needed,
-        // and load all its dependencies.
-        val mainClass: Class<*> = ProcedureArgumentsDeserializer.ensureModuleLoaded(mainClassName)
+        // and load all its dependencies. A workspace jar is loaded from its own file
+        // instead, without installing it into the module library.
+        val mainClass: Class<*> = if (moduleJar != null) {
+            ProcedureArgumentsDeserializer.ensureModuleLoadedFromJar(moduleJar, mainClassName)
+        } else {
+            ProcedureArgumentsDeserializer.ensureModuleLoaded(mainClassName)
+        }
         require(AkibaModule::class.java.isAssignableFrom(mainClass)) {
             "$mainClassName is not a subclass of AkibaModule"
         }

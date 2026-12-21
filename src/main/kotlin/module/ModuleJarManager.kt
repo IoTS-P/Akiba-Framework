@@ -5,11 +5,13 @@ import java.net.URLClassLoader
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.time.Instant
 import java.util.jar.JarFile
 import kotlin.io.path.exists
 import kotlin.io.path.isDirectory
 import org.apache.logging.log4j.LogManager
 import org.apache.logging.log4j.Logger
+import org.iotsplab.akiba.utils.AkibaJson
 
 /**
  * Manages module jar files under `modules/`: `modules/<name>.jar` is available
@@ -26,6 +28,15 @@ object ModuleJarManager {
     /** Root directory for all module jars. */
     val modulesRoot: Path = Path.of("modules").toAbsolutePath().normalize()
 
+    data class ModuleIssue(
+        /** `missing-dependency`, `dependency-broken`, or another short machine-readable kind. */
+        val type: String,
+        /** Human-readable explanation shown in the module details pane. */
+        val message: String,
+        /** The dependency module this issue is about, when it is about one. */
+        val dependency: String? = null,
+    )
+
     data class ModuleEntry(
         val mainClassName: String,
         val jarFileName: String,
@@ -33,6 +44,41 @@ object ModuleJarManager {
         val owner: String?,
         /** Absolute path to the jar file. */
         val jarPath: String,
+        /** `Module-Version` from the manifest, when present. */
+        val version: String? = null,
+        /** Direct module dependencies declared in `META-INF/module-deps`. */
+        val dependencies: List<String> = emptyList(),
+        /** Modules that declare this module as a direct dependency. */
+        val dependents: List<String> = emptyList(),
+        /** Dependency/health problems found by the current analysis. */
+        val issues: List<ModuleIssue> = emptyList(),
+    )
+
+    data class PersistedHealth(
+        val checkedAt: String = "",
+        val scopes: Map<String, PersistedScope> = emptyMap(),
+    )
+
+    data class PersistedScope(
+        val checkedAt: String = "",
+        val modules: List<ModuleEntry> = emptyList(),
+    )
+
+    /** Persisted dependency-health snapshot, shared by the server, workers and plan JVMs. */
+    private val healthFile: Path = modulesRoot.resolve(".module-health.json")
+    private val healthWriteLock = Any()
+
+    /**
+     * Thrown when a requested module is blocked by the saved/current dependency analysis.
+     * Both the agent tool and the plan runner reject before opening a program or starting
+     * the module process.
+     */
+    class ModuleDependencyException(
+        val moduleClass: String,
+        val issues: List<ModuleIssue>,
+    ) : IllegalStateException(
+        "Module '$moduleClass' cannot run because of dependency problem(s): " +
+            issues.joinToString("; ") { it.message }
     )
 
     // ── Path helpers ──────────────────────────────────────────────
@@ -72,7 +118,202 @@ object ModuleJarManager {
             }
         }
 
-        return merged.values.toList()
+        val analyzed = analyzeModules(merged.values.toList())
+        persistHealth(username, analyzed)
+        return analyzed
+    }
+
+    /**
+     * Every module jar in the library, independent of the caller's username. Runtime
+     * resolution (`ProcedureArgumentsDeserializer`) searches all one-level user
+     * directories, so the runtime dependency gate uses the same view.
+     */
+    fun listAllModules(): List<ModuleEntry> {
+        val merged = linkedMapOf<String, ModuleEntry>()
+        scanJars(modulesRoot)?.forEach { entry -> merged.putIfAbsent(entry.mainClassName, entry) }
+        modulesRoot.toFile().listFiles { file -> file.isDirectory }?.sortedBy { it.name }?.forEach { dir ->
+            scanJars(dir.toPath(), owner = dir.name)?.forEach { entry -> merged[entry.mainClassName] = entry }
+        }
+        return analyzeModules(merged.values.toList())
+    }
+
+    /**
+     * Reject a module before it starts when its dependency graph is broken.
+     *
+     * A workspace jar is analyzed in the context of the installed modules (it may declare
+     * dependencies and may be an override with the same main class). For library modules
+     * the current analysis is recomputed and also written by [listModules], so the saved
+     * snapshot and the runtime gate agree.
+     */
+    @Throws(ModuleDependencyException::class)
+    fun requireRunnable(className: String, jarPath: Path? = null) {
+        if (jarPath != null) {
+            val target = jarPath.toAbsolutePath().normalize()
+            if (!Files.isRegularFile(target)) return // let the loader report a missing jar
+            val mainClass = manifestMainClass(target) ?: className
+            val installed = listAllModules()
+                .filterNot { it.mainClassName == mainClass || it.jarPath == target.toString() }
+            val workspaceEntry = scanEntry(target, owner = null, mainClass = mainClass) ?: return
+            val analyzed = analyzeModules(installed + workspaceEntry)
+            val issues = analyzed.firstOrNull { it.jarPath == target.toString() }?.issues.orEmpty()
+            if (issues.isNotEmpty()) throw ModuleDependencyException(mainClass, issues)
+            return
+        }
+
+        val analyzed = listAllModules()
+        val entry = analyzed.firstOrNull { it.mainClassName == className }
+            ?: analyzed.firstOrNull {
+                it.mainClassName.substringAfterLast('.') == className.substringAfterLast('.')
+            }
+            ?: return // unknown class: the loader reports the missing class as before
+        if (entry.issues.isNotEmpty()) {
+            throw ModuleDependencyException(entry.mainClassName, entry.issues)
+        }
+    }
+
+    /** The latest saved health snapshot, for diagnostics and tests. */
+    fun persistedHealth(): PersistedHealth = readPersistedHealth()
+
+    private fun scanEntry(target: Path, owner: String?, mainClass: String): ModuleEntry? = runCatching {
+        val manifest = JarFile(target.toFile()).use { it.manifest }
+        val version = manifest?.mainAttributes?.getValue("Module-Version")
+            ?.trim()?.takeIf { it.isNotEmpty() }
+        ModuleEntry(
+            mainClassName = mainClass,
+            jarFileName = target.fileName.toString(),
+            owner = owner,
+            jarPath = target.toString(),
+            version = version,
+        )
+    }.getOrDefault(null)
+
+    private fun manifestMainClass(jar: Path): String? = runCatching {
+        JarFile(jar.toFile()).use { file ->
+            file.manifest?.mainAttributes?.getValue("Main-Class")?.trim()?.takeIf { it.isNotEmpty() }
+        }
+    }.getOrNull()
+
+    private fun persistHealth(scope: String, modules: List<ModuleEntry>) {
+        try {
+            synchronized(healthWriteLock) {
+                val current = readPersistedHealth()
+                val scopes = current.scopes.toMutableMap()
+                val checkedAt = Instant.now().toString()
+                scopes[scope] = PersistedScope(checkedAt, modules)
+                Files.createDirectories(modulesRoot)
+                val tmp = healthFile.resolveSibling(".module-health.json.tmp")
+                AkibaJson.mapper.writerWithDefaultPrettyPrinter().writeValue(
+                    tmp.toFile(),
+                    PersistedHealth(checkedAt = checkedAt, scopes = scopes),
+                )
+                try {
+                    Files.move(
+                        tmp, healthFile,
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE,
+                    )
+                } catch (_: Exception) {
+                    Files.move(tmp, healthFile, StandardCopyOption.REPLACE_EXISTING)
+                }
+            }
+        } catch (e: Exception) {
+            logger.warn("Failed to persist module health: ${e.message}")
+        }
+    }
+
+    private fun readPersistedHealth(): PersistedHealth = runCatching {
+        if (Files.isRegularFile(healthFile)) {
+            AkibaJson.mapper.readValue(healthFile.toFile(), PersistedHealth::class.java)
+        } else {
+            PersistedHealth()
+        }
+    }.getOrDefault(PersistedHealth())
+
+    /**
+     * Recompute dependency health for a complete set of available modules.
+     *
+     * Only metadata is read (manifest and `META-INF/module-deps`); no module code is loaded,
+     * so the analysis is safe to run on every list request. A module that depends on a
+     * broken module is also reported, since loading it would fail through that dependency.
+     */
+    private fun analyzeModules(entries: List<ModuleEntry>): List<ModuleEntry> {
+        val byClass = entries.associateBy { it.mainClassName }
+        val dependencies = entries.associate { entry ->
+            entry.mainClassName to ModuleDepsReader.dependencies(entry.jarPath, entry.mainClassName)
+        }
+        val dependents = mutableMapOf<String, MutableList<String>>()
+        dependencies.forEach { (module, deps) ->
+            deps.forEach { dep ->
+                dependents.getOrPut(dep) { mutableListOf() }.add(module)
+            }
+        }
+
+        val issues = mutableMapOf<String, MutableList<ModuleIssue>>()
+        dependencies.forEach { (module, deps) ->
+            val list = issues.getOrPut(module) { mutableListOf() }
+            deps.forEach { dep ->
+                if (dep !in byClass) {
+                    list.add(ModuleIssue(
+                        type = "missing-dependency",
+                        message = "Requires $dep, which is not installed in the module library. " +
+                            "Install the dependency jar to resolve this issue.",
+                        dependency = dep,
+                    ))
+                }
+            }
+        }
+
+        // Propagate problems through the graph. Each (module, dependency) edge is added at
+        // most once, so cycles that contain no missing module are left alone and the loop
+        // always terminates.
+        var changed = true
+        while (changed) {
+            changed = false
+            dependencies.forEach { (module, deps) ->
+                val list = issues.getOrPut(module) { mutableListOf() }
+                deps.forEach { dep ->
+                    if (dep in byClass && dep != module) {
+                        val depIssues = issues[dep].orEmpty()
+                        if (depIssues.isNotEmpty() &&
+                            list.none { it.type == "dependency-broken" && it.dependency == dep }) {
+                            list.add(ModuleIssue(
+                                type = "dependency-broken",
+                                message = "Depends on $dep, which has dependency problems: " +
+                                    depIssues.first().message,
+                                dependency = dep,
+                            ))
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+
+        return entries.map { entry ->
+            entry.copy(
+                dependencies = dependencies[entry.mainClassName].orEmpty(),
+                dependents = dependents[entry.mainClassName].orEmpty().sorted(),
+                issues = issues[entry.mainClassName].orEmpty(),
+            )
+        }
+    }
+
+    /** Reads only what dependency analysis needs; a damaged jar simply has no dependencies. */
+    private object ModuleDepsReader {
+        fun dependencies(jarPath: String, selfClass: String): List<String> =
+            org.iotsplab.akiba.utils.ProcedureArgumentsDeserializer
+                .moduleDependencies(Path.of(jarPath))
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && it != selfClass }
+                .distinct()
+                .filterNot { jarContainsClass(jarPath, it) }
+                .toList()
+
+        private fun jarContainsClass(jarPath: String, className: String): Boolean = runCatching {
+            JarFile(File(jarPath)).use { jar ->
+                jar.getJarEntry(className.replace('.', '/') + ".class") != null
+            }
+        }.getOrDefault(false)
     }
 
     /**
@@ -93,11 +334,14 @@ object ModuleJarManager {
                         logger.warn("Jar ${jarFile.name} in $dir has no Main-Class attribute, skipped")
                         return@forEach
                     }
+                    val version = jar.manifest?.mainAttributes?.getValue("Module-Version")
+                        ?.trim()?.takeIf { it.isNotEmpty() }
                     results.add(ModuleEntry(
                         mainClassName = mainClass,
                         jarFileName = jarFile.name,
                         owner = owner,
                         jarPath = jarFile.toPath().toAbsolutePath().normalize().toString(),
+                        version = version,
                     ))
                 }
             } catch (e: Exception) {
@@ -120,7 +364,11 @@ object ModuleJarManager {
      * @return The installed [ModuleEntry].
      * @throws IllegalArgumentException If validation fails.
      */
-    fun installModuleJar(username: String, jarPath: Path): ModuleEntry {
+    fun installModuleJar(
+        username: String,
+        jarPath: Path,
+        preferredFileName: String? = null,
+    ): ModuleEntry {
         if (!jarPath.exists()) {
             throw IllegalArgumentException("Uploaded jar file not found")
         }
@@ -137,13 +385,29 @@ object ModuleJarManager {
         // Validate that the main class extends AkibaModule
         validateModuleClass(jarPath, mainClassName)
 
+        // Missing dependencies are allowed to install: the Modules page analyzes every change
+        // and marks the affected modules (including dependents) with actionable issues. The
+        // runtime loader still reports the missing dependency clearly when a module is run.
+        val missingDeps = org.iotsplab.akiba.utils.ProcedureArgumentsDeserializer
+            .missingModuleDependencies(jarPath)
+        if (missingDeps.isNotEmpty()) {
+            logger.warn(
+                "Installed module '$mainClassName' has missing dependency module(s): {}",
+                missingDeps.joinToString(),
+            )
+        }
+
         // Save to modules/<username>/
         val userDir = userModulesDir(username)
         Files.createDirectories(userDir)
 
-        val originalName = jarPath.fileName.toString()
+        // Upload routes write the body to a temporary file; keep the filename the user
+        // uploaded instead of exposing the temp file's generated name in the library.
+        val originalName = (preferredFileName ?: jarPath.fileName.toString())
+            .replace('\\', '/')
+            .substringAfterLast('/')
         // Reject path traversal in the filename itself
-        if (originalName.contains('/') || originalName.contains('\\') ||
+        if (originalName.isBlank() || originalName.contains('/') || originalName.contains('\\') ||
             originalName.contains("..") || originalName.contains('\u0000')) {
             throw IllegalArgumentException("Invalid jar filename: $originalName")
         }
@@ -160,10 +424,20 @@ object ModuleJarManager {
         Files.copy(jarPath, target, StandardCopyOption.REPLACE_EXISTING)
         logger.info("Installed module jar '$mainClassName' for user '$username' at ${target.fileName}")
 
-        // Refresh the module registry so the new jar is discoverable
+        // Refresh the module registry so the new jar is discoverable, then reload
+        // the dynamic class loader so a rebuilt module replaces the cached class.
         refreshModuleRegistry()
+        try {
+            org.iotsplab.akiba.utils.ProcedureArgumentsDeserializer.reloadModule(mainClassName, target)
+        } catch (e: Exception) {
+            logger.warn("Failed to reload module '$mainClassName': ${e.message}", e)
+        }
 
-        return ModuleEntry(
+        // Return the analyzed entry so the upload response already carries its dependency
+        // health; the Modules page also reloads the full list after every change.
+        return listModules(username).firstOrNull {
+            it.jarFileName == originalName && it.owner == username
+        } ?: ModuleEntry(
             mainClassName = mainClassName,
             jarFileName = originalName,
             owner = username,
@@ -258,8 +532,10 @@ object ModuleJarManager {
         Files.delete(target)
         logger.info("Deleted module jar '$jarFileName' for user '$username'")
 
-        // Refresh the module registry
+        // Refresh the module registry and recompute saved health, since deleting a module
+        // may break every module that depended on it.
         refreshModuleRegistry()
+        runCatching { listModules(username) }
     }
 
     // ── Registry refresh ──────────────────────────────────────────

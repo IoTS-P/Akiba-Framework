@@ -2,6 +2,8 @@ package org.iotsplab.akiba.llm.tool.core
 
 import org.iotsplab.akiba.data.database.AgentDatabaseClient
 import org.iotsplab.akiba.llm.agent.module.AgentModule
+import org.iotsplab.akiba.llm.tool.analysis.CompileModuleTool
+import org.iotsplab.akiba.llm.tool.analysis.ExportModuleSourcesTool
 import org.iotsplab.akiba.llm.tool.analysis.ListModulesTool
 import org.iotsplab.akiba.llm.tool.analysis.QueryGhidraAPITool
 import org.iotsplab.akiba.llm.tool.analysis.QueryModuleDataTool
@@ -54,6 +56,8 @@ object BuiltInTools {
      */
     fun all(parent: AgentModule, agentDbClient: AgentDatabaseClient, username: String? = null): List<Tool> = listOf(
         RunModuleTool(parent),
+        CompileModuleTool(parent, username),
+        ExportModuleSourcesTool(parent, username),
         RunPlanTool(parent),
         BackgroundTasksTool(parent),
         IdentifyArchitectureTool(parent),

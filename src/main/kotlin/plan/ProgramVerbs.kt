@@ -35,7 +35,10 @@ internal class ProgramOps(
                 "count" to programs.size,
             ),
         ) {
-            if (programs.isEmpty()) throw ProgramMissingException("<none matched>")
+            if (programs.isEmpty()) throw ProgramMissingException(
+                "<none matched>",
+                message = "importPrograms: no source programs matched; pass at least one program from programs(...)",
+            )
             runtime.copyPrograms(programs, target)
         }
 
@@ -48,7 +51,10 @@ internal class ProgramOps(
                 "count" to binaries.size,
             ),
         ) {
-            if (binaries.isEmpty()) throw ProgramMissingException("<none matched>")
+            if (binaries.isEmpty()) throw ProgramMissingException(
+                "<none matched>",
+                message = "createPrograms: no binaries matched; pass at least one binary from binaries(...)",
+            )
             runtime.createPrograms(binaries, target)
         }
 }

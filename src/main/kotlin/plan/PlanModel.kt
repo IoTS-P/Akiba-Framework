@@ -51,8 +51,15 @@ data class ModuleSpec(
     val config: Map<String, Any?>? = null,
     /** Open the program for writing and save it after the run. */
     val writable: Boolean = false,
+    /**
+     * Optional workspace-relative jar to run instead of the installed module library,
+     * e.g. `modules/build/amod-MyModule-1.0.jar`. Relative paths resolve against the
+     * conversation workspace.
+     */
+    val jarPath: String? = null,
 ) {
     fun withTimeout(seconds: Int) = copy(timeoutSeconds = seconds)
     fun withConfig(values: Map<String, Any?>) = copy(config = values)
     fun writable() = copy(writable = true)
+    fun jar(path: String) = copy(jarPath = path)
 }

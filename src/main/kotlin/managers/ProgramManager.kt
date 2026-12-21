@@ -871,7 +871,9 @@ object ProgramManager {
         // Only the raw loader takes a base address; handing it to a format loader makes
         // Ghidra warn about an argument it skips.
         if (!baseAddress.isNullOrBlank() && (loader == null || loader == BinaryLoader::class.java)) {
-            builder.addLoaderArg("baseAddr", baseAddress)
+            // Loader.createArg prefixes the loader arguments with "-loader-"; passing the
+            // bare name made LoaderArgsOptionChooser skip it and the raw image always sat at 0.
+            builder.addLoaderArg("-loader-baseAddr", baseAddress)
         }
 
         val loadResults = try {

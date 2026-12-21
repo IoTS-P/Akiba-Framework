@@ -312,6 +312,20 @@ object AgentBuilderComponents {
             description = "Read a file from an installed skill package."
         ),
         ToolDescriptor(
+            name = "compile_module",
+            risk = "high",
+            capabilities = setOf("WRITE_FS"),
+            childEligible = false,
+            description = "Compile a Kotlin AkibaModule into a workspace jar (does not install it into the library)."
+        ),
+        ToolDescriptor(
+            name = "export_module_sources",
+            risk = "low",
+            capabilities = setOf("READ_FS", "WRITE_FS"),
+            childEligible = true,
+            description = "Export embedded source code of installed Akiba modules into the workspace."
+        ),
+        ToolDescriptor(
             name = "run_script",
             risk = "high",
             capabilities = setOf("EXEC_SCRIPT"),
@@ -450,6 +464,13 @@ object AgentBuilderComponents {
             capabilities = setOf("READ_FS"),
             childEligible = true,
             description = "Search the workspace for a pattern."
+        ),
+        ToolDescriptor(
+            name = "link_framework_sources",
+            risk = "low",
+            capabilities = setOf("READ_FS"),
+            childEligible = true,
+            description = "Create a read-only workspace symlink to the framework Kotlin sources."
         )
     ).associateBy { it.name }
 

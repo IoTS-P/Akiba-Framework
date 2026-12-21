@@ -31,10 +31,12 @@ fun ListModulesTool(): Tool = Tool(
     try {
         ProcedureArgumentsDeserializer.peekAllModules()
         val modules = ProcedureArgumentsDeserializer.allModules.map { (className, path) ->
-            mapOf(
-                "className" to className,
-                "jarFile" to path.fileName.toString()
-            )
+            val missing = ProcedureArgumentsDeserializer.missingModuleDependencies(path)
+            buildMap {
+                put("className", className)
+                put("jarFile", path.fileName.toString())
+                if (missing.isNotEmpty()) put("missingDependencies", missing)
+            }
         }
         mapper.writeValueAsString(modules)
     } catch (e: Exception) {
