@@ -60,7 +60,9 @@ class Main : Runnable {
             var failed = false
             try {
                 val scope = org.iotsplab.akiba.plan.PlanScope(
-                    org.iotsplab.akiba.plan.CliPlanRuntime(),
+                    org.iotsplab.akiba.plan.CliPlanRuntime(
+                        java.nio.file.Path.of(ConfigManager.projectConf.projectRoot).toAbsolutePath().normalize()
+                    ),
                     org.iotsplab.akiba.plan.PlanJournal.at(java.io.File(path).resolveSibling("run.jsonl")),
                 )
                 org.iotsplab.akiba.plan.PlanCompiler().run(java.io.File(path), scope)

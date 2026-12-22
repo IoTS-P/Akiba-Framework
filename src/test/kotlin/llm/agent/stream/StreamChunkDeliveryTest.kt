@@ -38,6 +38,8 @@ class StreamChunkDeliveryTest {
             generation = snap.generation
             for (chunk in snap.chunks) {
                 if (chunk.seq > cursor) cursor = chunk.seq
+                // Tool lifecycle events ride the stream but are not answer text.
+                if (chunk.kind == StreamChunkBus.KIND_TOOL_START || chunk.kind == StreamChunkBus.KIND_TOOL_END) continue
                 if (chunk.delta.isNotEmpty()) text.append(chunk.delta)
             }
             if (snap.done && snap.generation != finishedGeneration) {
@@ -180,6 +182,45 @@ class StreamChunkDeliveryTest {
         assertEquals("streaming chat stalled", snap.error)
         assertTrue(snap.done)
         println("interrupted text=\"${poller.lastGenerationText}\" error=${snap.error}")
+    }
+
+    @Test
+    fun `a tool event reopens a finished generation`() {
+        val sessionId = "test-tool-reopens"
+        val poller = Poller(sessionId)
+        // The LLM call that asks for a tool finishes its stream normally before the
+        // tool runs; its `done` must not leave the turn looking finished while the
+        // tool is still working (a browser joining mid-tool used to skip the event).
+        publishGeneration(sessionId, listOf("running a tool"), poller, pollEvery = 1)
+        assertTrue(poller.poll(), "the LLM generation's done is delivered")
+        StreamChunkBus.publish(
+            StreamChunkBus.Chunk(
+                sessionId = sessionId,
+                delta = """{"id":"run_script:1","name":"run_script","args":"{}"}""",
+                chunkCount = 0,
+                byteCount = 0,
+                kind = StreamChunkBus.KIND_TOOL_START,
+            )
+        )
+        val running = StreamChunkBus.historySince(sessionId, 0)!!
+        assertTrue(!running.done, "tool_start reopens the stream while the tool runs")
+        assertEquals(1, running.chunks.count { it.kind == StreamChunkBus.KIND_TOOL_START })
+        // A browser that joins now must not take the early-return "already finished" path.
+        val joined = Poller(sessionId)
+        assertTrue(!joined.poll(), "joining while a tool runs must not finish the stream")
+        StreamChunkBus.publish(
+            StreamChunkBus.Chunk(
+                sessionId = sessionId,
+                delta = """{"id":"run_script:1","ms":1200}""",
+                chunkCount = 0,
+                byteCount = 0,
+                kind = StreamChunkBus.KIND_TOOL_END,
+            )
+        )
+        assertTrue(!StreamChunkBus.historySince(sessionId, 0)!!.done, "tool_end keeps the turn open")
+        publishGeneration(sessionId, listOf("final answer"), poller, pollEvery = 1)
+        assertTrue(poller.poll(), "the following generation's done closes the turn")
+        assertEquals("final answer", poller.lastGenerationText)
     }
 
     @Test

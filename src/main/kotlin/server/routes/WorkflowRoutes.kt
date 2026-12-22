@@ -418,7 +418,12 @@ fun Route.workflowRoutes(daemonHost: String, daemonPort: Int) {
 
     get("/workflow/projects") {
         try {
-            val projectDirectory = call.currentUserProjectDirectory()
+            val instance = call.instanceHeader()
+            val projectDirectory = if (instance != null) {
+                ghidraProjectsRootFor(instance)
+            } else {
+                call.currentUserGhidraProjectsRoot()
+            }
             call.respond(mapOf("projects" to WorkspaceManager.listGhidraProjects(projectDirectory)))
         } catch (e: Exception) {
             val (status, body) = errorPayload(e)

@@ -125,7 +125,7 @@ fun RunModuleTool(parent: AkibaModule): Tool = Tool(
             ?: return@Tool failure("Could not read Main-Class from '$requestedJar'; pass className")
     }
 
-    val targetId = (args["targetId"] as? Number)?.toInt() ?: parent.id
+    val targetId = (args["targetId"] as? Number)?.toInt() ?: parent.resolvedBinaryId
     val configJson = args["configJson"] as? String
     val timeout = (args["timeout"] as? Number)?.toInt() ?: AkibaModule.DEFAULT_TIMEOUT
     val skipDbWrite = args["skipDbWrite"] as? Boolean ?: false
@@ -135,8 +135,9 @@ fun RunModuleTool(parent: AkibaModule): Tool = Tool(
         measureTimeMillis {
             runBlocking {
                 // Resolve the program for the target binary
-                val targetProgram = if (targetId == parent.id) {
-                    parent.program ?: parent.getProgram(targetId)
+                val targetProgram = if (parent.program != null &&
+                    (targetId == parent.id || targetId == parent.resolvedBinaryId)) {
+                    parent.program!!
                 } else {
                     parent.getProgram(targetId)
                         ?: return@runBlocking run {

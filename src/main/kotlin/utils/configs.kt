@@ -525,6 +525,29 @@ object ProcedureArgumentsDeserializer: JsonDeserializer<ProcedureArguments>() {
             ?.takeIf { it.toFile().isFile }
     }
 
+    /**
+     * Drop a deleted jar from the resolver maps and rebuild the class loader.
+     *
+     * `jarLoaded` and `allModules` are append-only during normal scans; without this, a
+     * deleted module's class and URL remain visible until the process restarts.
+     */
+    @Synchronized
+    fun forgetModuleJar(jarPath: Path) {
+        val normalized = jarPath.toAbsolutePath().normalize()
+        allModules.entries
+            .filter { it.value.toAbsolutePath().normalize() == normalized }
+            .map { it.key }
+            .forEach { allModules.remove(it) }
+        val stale = jarLoaded.filter { url ->
+            runCatching { File(url.toURI()).toPath().toAbsolutePath().normalize() == normalized }
+                .getOrDefault(false)
+        }
+        jarLoaded.removeAll(stale.toSet())
+        if (isLoaderInitialized()) {
+            loader = URLClassLoader(jarLoaded.toTypedArray())
+        }
+    }
+
     @Throws(ClassNotFoundException::class)
     @Synchronized
     fun ensureModuleLoaded(className: String): Class<*> {

@@ -102,6 +102,13 @@ class LlmTransport(
                     return result
                 } catch (e: Exception) {
                     progress.finish(succeeded = false)
+                    // A cancelled coroutine is a user stop (or worker shutdown), not a
+                    // provider failure: propagating cancellation lets the worker end the
+                    // turn promptly. Treating it as an LLM error used to fire the
+                    // one-shot compaction hook and the retry loop while the user was
+                    // waiting to send a new message, making a cancel look like a
+                    // timeout/retry.
+                    e.findCancellation()?.let { throw it }
                     // Walk the cause chain so wrapper exceptions (e.g.
                     // "DeepSeek streaming error") don't hide the provider's
                     // actual error payload underneath.
@@ -237,10 +244,10 @@ class LlmTransport(
                         } else if (backoffMs > 0) {
                             delay(backoffMs)
                         }
-                    } catch (_: kotlinx.coroutines.CancellationException) {
+                    } catch (e: kotlinx.coroutines.CancellationException) {
                         stats.lastError = "LLM retry cancelled: ${e.message}"
                         logger.warn(stats.lastError)
-                        return null
+                        throw e
                     }
                 }
             }
@@ -371,6 +378,10 @@ class LlmTransport(
                 }
             }
         } catch (e: Exception) {
+            // A cancelled coroutine is a user stop, not a streaming failure: never
+            // publish an error/persist an interrupted partial for it. The cancel route
+            // already marks the stream done with the user-cancelled reason.
+            e.findCancellation()?.let { throw it }
             // On streaming failure we surface the error to the caller
             // (the retry loop in [callLLM] will catch and retry).
             // Notify stream subscribers so the frontend can mark the
@@ -536,3 +547,9 @@ private fun formatBackoffDuration(ms: Long): String {
         }
     }
 }
+
+/** Returns the cancellation at the root of [this] failure chain, if any. */
+private fun Throwable.findCancellation(): kotlinx.coroutines.CancellationException? =
+    generateSequence(this) { it.cause }
+        .filterIsInstance<kotlinx.coroutines.CancellationException>()
+        .firstOrNull()

@@ -111,6 +111,12 @@ abstract class AgentModule(
      */
     var agentSessionId: String? = null
 
+    /** Binary id of the program this conversation opened, when the server could resolve it. */
+    var agentBinaryId: Int? = null
+
+    override val resolvedBinaryId: Int
+        get() = id.takeIf { it > 0 } ?: agentBinaryId ?: id
+
     /**
      * What this conversation may do. Read from its profile at the start of every turn, so a
      * change made in the settings panel takes effect on the next turn rather than mid-run.
@@ -913,7 +919,6 @@ abstract class AgentModule(
         transcript(transcript)
         strategy(agentStrategy())
         maxIterations(resolveMaxIterations())
-        enrichSystemPrompt(true)
         auditToolCalls(true)
         agentDbClient(this@AgentModule.agentDbClient)
         harness(profileHarness ?: agentHarness())

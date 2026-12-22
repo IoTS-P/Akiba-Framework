@@ -147,11 +147,11 @@ object ProjectLock {
         }
     }
 
-    /** Remove owner files whose process no longer exists. */
+    /** Remove owner files whose process no longer exists, including per-instance dirs. */
     fun sweepStaleOwners(projectDirectory: Path) {
         if (!Files.isDirectory(projectDirectory)) return
-        Files.newDirectoryStream(projectDirectory, "*$OWNER_SUFFIX").use { stream ->
-            stream.forEach { file ->
+        Files.walk(projectDirectory, 2).use { stream ->
+            stream.filter { it.fileName?.toString()?.endsWith(OWNER_SUFFIX) == true }.forEach { file ->
                 val parsed = runCatching {
                     AkibaJson.mapper.readValue(file.toFile(), ProjectLockOwner::class.java)
                 }.getOrNull()

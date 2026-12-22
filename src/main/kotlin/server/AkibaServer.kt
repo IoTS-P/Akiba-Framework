@@ -123,9 +123,10 @@ object AkibaServer {
         }.onFailure { logger.warn("Project owner sweep failed: ${it.message}") }
 
         // Drop index rows of projects deleted while the server was down: the
-        // Details browser would otherwise keep showing their trees.
+        // Details browser would otherwise keep showing their trees. Each instance
+        // has its own projects root below the base directory.
         runCatching {
-            ProjectIndex.reconcile(java.nio.file.Path.of("ghidra_projects"))
+            ProjectIndex.reconcileAll(java.nio.file.Path.of("ghidra_projects"))
         }.onFailure { logger.warn("Project index reconcile failed: ${it.message}") }
 
         // ── JVM shutdown hook ─────────────────────────────────────────

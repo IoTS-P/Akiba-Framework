@@ -68,7 +68,12 @@ fun ScriptLibraryTool(
         appendLine("  run    — Execute a script by name with optional parameters.")
         appendLine()
         appendLine("IMPORTANT: Prefer using scripts from this library over writing custom scripts")
-        appendLine("with run_script. Only write custom scripts when the library doesn't cover your need.")
+        appendLine("with run_script, and over compiling custom modules with compile_module. Do not")
+        appendLine("reimplement disassembly, decompilation, xrefs, strings, dangerous-call search,")
+        appendLine("comments, signatures, data types, memory reads or other standard analysis as a")
+        appendLine("new module. Only write a custom script/module when no library script covers the task.")
+        appendLine("To analyze another program in the same project (for example an imported firmware")
+        appendLine("component), pass programPath (e.g. \\\"2-httpd\\\") instead of writing a module.")
         appendLine("User-saved scripts are also listed here; only reusable scripts with metadata comments")
         appendLine("should be saved to avoid polluting future sessions with one-off analysis code.")
         appendLine()
@@ -121,6 +126,11 @@ fun ScriptLibraryTool(
         ToolParameter(
             "binaryId", "integer",
             "Optional: run the script against ANOTHER binary's Program (must be in the module's allowlist, e.g. libraries imported from the analyzed file). Omit to use the current binary.",
+            required = false
+        ),
+        ToolParameter(
+            "programPath", "string",
+            "Optional: project-relative path of another program in this conversation's project (for example '2-httpd' from manage_program list). Runs the script on that program instead of the current one. Prefer this for imported firmware components; do not combine with binaryId.",
             required = false
         )
     ),
@@ -192,12 +202,14 @@ fun ScriptLibraryTool(
                 else -> return@Tool "Error: 'parameters' must be a JSON object or a JSON string, " +
                     "got ${rawParams.javaClass.simpleName}"
             }
+            val programPath = (args["programPath"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
             // Optional cross-binary target — restricted to the module's
             // own binary plus its explicit allowlist (authorization at
-            // the trust boundary; reject anything else).
+            // the trust boundary; reject anything else). A project-relative
+            // path is resolved inside this conversation's project instead.
             val requestedBinaryId = (args["binaryId"] as? Number)?.toInt()
             val targetBinaryId = requestedBinaryId ?: parent.id
-            if (targetBinaryId != parent.id &&
+            if (programPath == null && targetBinaryId != parent.id &&
                 targetBinaryId !in additionalAllowedBinaryIds()
             ) {
                 return@Tool mapper.writeValueAsString(mapOf(
@@ -205,10 +217,12 @@ fun ScriptLibraryTool(
                     "error" to "binaryId=$targetBinaryId is not allowed for this module. " +
                         "Only the current binary (id=${parent.id}) and binaries explicitly " +
                         "imported by it (e.g. libraries extracted from the analyzed file) " +
-                        "may be targeted.",
+                        "may be targeted. Pass programPath for another program in this project.",
                 ))
             }
-            runLibraryScript(agentDbClient, parent, scriptName, parameters, mapper, targetBinaryId)
+            runLibraryScript(
+                agentDbClient, parent, scriptName, parameters, mapper, targetBinaryId, programPath
+            )
         }
         else -> "Error: unknown action '$action'. Use 'search', 'read', or 'run'."
     }
@@ -471,14 +485,23 @@ private fun runLibraryScript(
     parameters: Map<String, Any?>,
     mapper: com.fasterxml.jackson.databind.ObjectMapper,
     targetBinaryId: Int = parent.id,
+    programPath: String? = null,
 ): String {
     val script = loadDbLibraryScripts(agentDbClient).firstOrNull { it.name == scriptName }
         ?: return "Error: Script '$scriptName' not found in library. Use 'search' action to see available scripts."
 
     // Resolve the target Program: the module's own binary uses the
     // already-open Program; an allowlisted sub-binary is opened via the
-    // module's getProgram (same convention as RunScriptTool).
-    val targetProgram = if (targetBinaryId == parent.id) {
+    // module's getProgram (same convention as RunScriptTool). A project path
+    // lets the conversation run an existing script on an imported sibling
+    // program instead of inventing a module for it.
+    val targetProgram = if (programPath != null) {
+        parent.getProgramByPath(programPath)
+            ?: return mapper.writeValueAsString(mapOf(
+                "success" to false,
+                "error" to "Program not found at path '$programPath' in this conversation's project",
+            ))
+    } else if (targetBinaryId == parent.id) {
         parent.program
     } else {
         parent.getProgram(targetBinaryId) ?: return mapper.writeValueAsString(mapOf(
@@ -486,6 +509,10 @@ private fun runLibraryScript(
             "error" to "Program not found for binaryId=$targetBinaryId",
         ))
     }
+    val effectiveBinaryId = if (programPath != null && targetProgram != null) {
+        org.iotsplab.akiba.managers.ProgramIdentity.readBinaryId(targetProgram)?.toInt()
+            ?: targetBinaryId
+    } else targetBinaryId
 
     // -----------------------------------------------------------------
     //  Reverse-mistake guard: detect when the LLM put a tool_call JSON
@@ -557,7 +584,7 @@ private fun runLibraryScript(
     }
     if (scriptDbId >= 0) {
         try {
-            executionId = agentDbClient.createScriptExecution(scriptDbId, targetBinaryId)
+            executionId = agentDbClient.createScriptExecution(scriptDbId, effectiveBinaryId)
             agentDbClient.updateScriptExecution(executionId, null, "running", null)
         } catch (e: Exception) {
             swallowedLog.warn("runLibraryScript: {}", e.message)
@@ -570,7 +597,7 @@ private fun runLibraryScript(
             runBlocking {
                 val instance = ScriptInstance.compile(finalSource, script.className)
                 val scriptObj = instance.newInstance(
-                    binaryId = targetBinaryId,
+                    binaryId = effectiveBinaryId,
                     program = targetProgram,
                     skipDbWrite = true
                 )

@@ -340,6 +340,13 @@ object AgentBuilderComponents {
             description = "Search and read Ghidra API documentation."
         ),
         ToolDescriptor(
+            name = "web_search",
+            risk = "low",
+            capabilities = setOf("NETWORK"),
+            childEligible = true,
+            description = "Search the public web and return cleaned, size-limited results."
+        ),
+        ToolDescriptor(
             name = "run_shell",
             risk = "high",
             capabilities = setOf("SHELL_EXEC"),

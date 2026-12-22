@@ -56,7 +56,15 @@ private val swallowedLog = LogManager.getLogger("RunScriptTool")
 fun RunScriptTool(parent: AkibaModule, agentDbClient: AgentDatabaseClient): Tool = Tool(
     name = "run_script",
     description = buildString {
-        appendLine("Compile and run a Kotlin script that analyzes the current binary loaded in Ghidra.")
+        appendLine("Compile and run a one-off Kotlin script (class extending AkibaScript) against a program in this conversation's project.")
+        appendLine("STOP: before writing a custom script, check script_library for an existing script.")
+        appendLine("Standard analysis is already covered there: disassemble_function, decompile_function, get_xrefs,")
+        appendLine("search_strings, list_strings, find_dangerous_calls, set_get_comment, manage_func_signature,")
+        appendLine("list_functions, binary_info, read_memory, search_memory and more. Use script_library action=search")
+        appendLine("and action=run for those tasks instead of reimplementing them with run_script or compile_module.")
+        appendLine("Use run_script only for custom analysis logic the library scripts do not cover, or a quick experiment.")
+        appendLine("Targeting another program: defaults to the current program. To analyze another program in the")
+        appendLine("same project (for example an imported firmware component), pass programPath (e.g. \"2-httpd\") or targetId.")
         appendLine("The script must define a class extending AkibaScript with an execute() method.")
         appendLine("Inside execute(), use `program` to access the Ghidra Program object,")
         appendLine("`appendOutput()`/`appendLine()` to produce text output, and `updateData()` for structured results.")
@@ -77,6 +85,8 @@ fun RunScriptTool(parent: AkibaModule, agentDbClient: AgentDatabaseClient): Tool
         appendLine("- IMPORTANT: You MUST NOT write scripts that invoke the decompiler (DecompInterface,")
         appendLine("  FlatDecompilerAPI, ghidra.app.decompiler.*) before the target function has been")
         appendLine("  disassembled via `disassemble_function`. Decompilation is ONLY allowed AFTER disassembly.")
+        appendLine("- The examples below demonstrate Kotlin syntax only; for list-functions, disassembly and")
+        appendLine("  dangerous-call search use the existing script_library scripts instead of copying these.")
         appendLine()
         appendLine("=== EXAMPLE 1: List all functions ===")
         appendLine("```kotlin")
@@ -166,7 +176,12 @@ fun RunScriptTool(parent: AkibaModule, agentDbClient: AgentDatabaseClient): Tool
         ),
         ToolParameter(
             "targetId", "integer",
-            "Binary ID to run the script on. Defaults to the current binary.",
+            "Binary ID to run the script on. Defaults to the current binary. Prefer programPath when you know the project-relative path.",
+            required = false
+        ),
+        ToolParameter(
+            "programPath", "string",
+            "Optional project-relative path of another program in this conversation's project (for example '2-httpd'). Runs the script on that program instead of the current one. Do not combine with targetId.",
             required = false
         ),
         ToolParameter(
@@ -215,7 +230,8 @@ fun RunScriptTool(parent: AkibaModule, agentDbClient: AgentDatabaseClient): Tool
 
     val declaredClass = Regex("""\bclass\s+(\w+)""").find(source)?.groupValues?.get(1)
     val className = args["className"] as? String ?: declaredClass ?: "AkibaDynamicScript"
-    val targetId = (args["targetId"] as? Number)?.toInt() ?: parent.id
+    var targetId = (args["targetId"] as? Number)?.toInt() ?: parent.id
+    val programPath = (args["programPath"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
     val saveToLibrary = args["saveToLibrary"] as? Boolean ?: false
     val scriptDescription = args["description"] as? String ?: ""
 
@@ -300,7 +316,24 @@ fun RunScriptTool(parent: AkibaModule, agentDbClient: AgentDatabaseClient): Tool
     }
 
     // 3. Resolve program
-    val targetProgram = if (targetId == parent.id) {
+    val targetProgram = if (programPath != null) {
+        parent.getProgramByPath(programPath)
+            ?: run {
+                try {
+                    if (executionId != null) {
+                        agentDbClient.updateScriptExecution(
+                            executionId, null, "failed", "Program not found at path '$programPath'"
+                        )
+                    }
+                } catch (e: Exception) {
+                    swallowedLog.warn("execute: {}", e.message)
+                }
+                return@Tool mapper.writeValueAsString(mapOf(
+                    "success" to false,
+                    "error" to "Program not found at path '$programPath' in this conversation's project"
+                ))
+            }
+    } else if (targetId == parent.id) {
         parent.program
     } else {
         parent.getProgram(targetId)
@@ -319,6 +352,11 @@ fun RunScriptTool(parent: AkibaModule, agentDbClient: AgentDatabaseClient): Tool
                     "error" to "Program not found for binary id=$targetId"
                 ))
             }
+    }
+    if (programPath != null) {
+        targetId = targetProgram?.let {
+            org.iotsplab.akiba.managers.ProgramIdentity.readBinaryId(it)?.toInt()
+        } ?: parent.id
     }
 
     // 4. Compile, load, run

@@ -25,6 +25,7 @@ import org.iotsplab.akiba.utils.AkibaJson
 fun CompileModuleTool(parent: AkibaModule, username: String? = null): Tool = Tool(
     name = "compile_module",
     description = buildString {
+        appendLine("STOP — check script_library first: standard Ghidra operations (disassembly, decompilation, xrefs, strings, dangerous-call search, comments, signatures, data types, memory reads) already exist as library scripts. Run them with script_library action=run (use programPath for another program in the project). Do not compile a new module to reimplement one of those tasks.")
         appendLine("STOP — before writing or editing module code, strongly read the module-dev skill first:")
         appendLine("  read_skill {\"skillId\": \"module-dev\"}  (or search_skill {\"query\": \"module-dev\"} if unsure)")
         appendLine("It documents the AkibaModule lifecycle, config/table contracts, annotations, cross-module")

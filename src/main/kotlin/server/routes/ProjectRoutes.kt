@@ -58,6 +58,29 @@ import org.iotsplab.akiba.managers.WorkspaceManager
 /** Where ignored failures are reported for this file. */
 private val swallowedLog = LogManager.getLogger("ProjectRoutes")
 
+/**
+ * A metadata value recorded on a binary that is still a real choice.
+ *
+ * Old rows and the architecture-identification module store placeholders such
+ * as "n/a" and "unknown" when nothing was identified. Treating those as a
+ * recorded language/compiler/format made a brand-new file fail as if the user
+ * had supplied bad settings ("The recorded settings did not help"), instead
+ * of going through the headerless-import prompt or plain detection.
+ */
+private fun String?.recordedSetting(): String? =
+    this?.trim()?.takeIf { it.isNotEmpty() && !it.equals("n/a", true) && !it.equals("unknown", true) }
+
+/**
+ * The selected instance and its Ghidra project root.
+ *
+ * Every project endpoint is instance-scoped: the project directory, its workspace
+ * and the database rows all belong to the instance named by `X-Akiba-Instance`.
+ */
+private suspend fun ApplicationCall.requireProjectRoot(): Pair<String, Path>? {
+    val instance = requireInstanceHeader() ?: return null
+    return instance to ghidraProjectsRootFor(instance)
+}
+
 data class GhidraProjectInfo(
     val name: String,
     val sessionCount: Int,
@@ -217,31 +240,24 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
     // always sends a JWT, so anything below must be signed in.
     get("/projects") {
         if (!call.requireAuthenticated()) return@get
+        val (instance, projectDirectory) = call.requireProjectRoot() ?: return@get
         try {
-            val projectDirectory = call.currentUserGhidraProjectsRoot()
             Files.createDirectories(projectDirectory)
 
             // Best-effort session counts. The Projects page works without a daemon —
             // any DB error is logged and surfaced as zeros rather than breaking the
-            // page. This keeps the page usable when no instance has been selected.
+            // page.
             val sessionCounts = mutableMapOf<String, Int>()
-            val instance = call.instanceHeader()
-            // The instance must belong to the caller: the server authenticates
-            // to the daemon as the instance owner.
-            if (instance != null && !call.requireInstanceOwnership(instance))
-                return@get
-            if (instance != null) {
-                try {
-                    withDaemonSession(daemonHost, daemonPort, instance) { dbClient ->
-                        org.iotsplab.akiba.data.database.AgentDatabaseClient(dbClient)
-                            .listSessions(status = "closed", limit = 500)
-                            .mapNotNull { it.projectName?.takeIf { p -> p.isNotBlank() } }
-                            .forEach { sessionCounts[it] = (sessionCounts[it] ?: 0) + 1 }
-                    }
-                } catch (e: Exception) {
-                    swallowedLog.warn("projectRoutes: {}", e.message)
-                    // DB unavailable / not selected — keep zero counts and proceed.
+            try {
+                withDaemonSession(daemonHost, daemonPort, instance) { dbClient ->
+                    org.iotsplab.akiba.data.database.AgentDatabaseClient(dbClient)
+                        .listSessions(status = "closed", limit = 500)
+                        .mapNotNull { it.projectName?.takeIf { p -> p.isNotBlank() } }
+                        .forEach { sessionCounts[it] = (sessionCounts[it] ?: 0) + 1 }
                 }
+            } catch (e: Exception) {
+                swallowedLog.warn("projectRoutes: {}", e.message)
+                // DB unavailable — keep zero counts and proceed.
             }
 
             val diskProjects = WorkspaceManager.listGhidraProjects(projectDirectory)
@@ -301,17 +317,17 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
     /** Create an empty Ghidra project. */
     post("/projects") {
         if (!call.requireAuthenticated()) return@post
+        val (instance, root) = call.requireProjectRoot() ?: return@post
         val req = call.receive<CreateProjectRequest>()
         val name = req.name.trim()
         if (!isValidProjectName(name)) {
             return@post call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Invalid project name: $name"))
         }
-        val root = call.currentUserGhidraProjectsRoot()
         if (Files.exists(root.resolve("$name.gpr")) || Files.exists(root.resolve("$name.rep"))) {
             return@post call.respond(HttpStatusCode.Conflict, mapOf("error" to "A project named '$name' already exists"))
         }
         try {
-            ProjectLock.asOwner(name, root, null, null) {
+            ProjectLock.asOwner(name, root, null, instance) {
                 WorkspaceManager.openOrCreateInteractiveProject(name, false, root)
                 WorkspaceManager.releaseActiveProject()
             }
@@ -329,6 +345,7 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
      */
     patch("/projects/{name}") {
         if (!call.requireAuthenticated()) return@patch
+        val (_, projectDirectory) = call.requireProjectRoot() ?: return@patch
         val projectName = call.parameters["name"]
             ?: return@patch call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing project name"))
         if (!isValidProjectName(projectName)) {
@@ -343,7 +360,6 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
             return@patch call.respond(mapOf("name" to newName, "renamed" to false))
         }
 
-        val projectDirectory = call.currentUserGhidraProjectsRoot()
         val gprFile = projectDirectory.resolve("$projectName.gpr")
         val repDir = projectDirectory.resolve("$projectName.rep")
         if (!gprFile.isRegularFile() && !repDir.isDirectory()) {
@@ -392,6 +408,7 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
 
     delete("/projects/{name}") {
         if (!call.requireAuthenticated()) return@delete
+        val (instance, projectDirectory) = call.requireProjectRoot() ?: return@delete
         val projectName = call.parameters["name"]
             ?: return@delete call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing project name"))
         if (!isValidProjectName(projectName)) {
@@ -401,7 +418,6 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
         val deleteLogs = call.request.queryParameters["deleteLogs"]?.equals("true", ignoreCase = true) == true
         val deleteAgentSessions = call.request.queryParameters["deleteAgentSessions"]?.equals("true", ignoreCase = true) == true
         val deleteWorkspace = call.request.queryParameters["deleteWorkspace"]?.equals("true", ignoreCase = true) == true
-        val projectDirectory = call.currentUserGhidraProjectsRoot()
 
         val grpFile = projectDirectory.resolve("$projectName.gpr")
         val repDir = projectDirectory.resolve("$projectName.rep")
@@ -488,17 +504,25 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
                                         val name = withGhidraProject.get("name")?.asText("") ?: ""
                                         val forkTo = withGhidraProject.get("forkTo")?.asText("") ?: ""
                                         val continueLog = withGhidraProject.get("continueLog")?.asText("") ?: ""
+                                        val configuredRoot = withGhidraProject.get("projectRoot")?.asText("") ?: ""
+                                        val sameProjectRoot = configuredRoot.isNotBlank() && runCatching {
+                                            java.nio.file.Path.of(configuredRoot).toAbsolutePath().normalize() == projectDirectory
+                                        }.getOrDefault(false)
 
                                         // `name` is the project association
                                         // in every mode; forkTo/continueLog
                                         // are additional hints when the run
-                                        // dir is named differently.
+                                        // dir is named differently. The run must
+                                        // also belong to this instance's project root,
+                                        // otherwise deleting `firmware` in one instance
+                                        // would delete another instance's same-named logs.
                                         val isAssociated =
-                                            name == projectName || logDir.name == projectName ||
+                                            sameProjectRoot && (
+                                                name == projectName || logDir.name == projectName ||
                                                 (mode == "fork" && forkTo.isNotBlank() &&
                                                     (forkTo == projectName || forkTo.endsWith("/$projectName"))) ||
                                                 (mode == "base" && continueLog.isNotBlank() &&
-                                                    (continueLog == projectName || continueLog.endsWith("/$projectName")))
+                                                    (continueLog == projectName || continueLog.endsWith("/$projectName"))))
 
                                         if (isAssociated) {
                                             logDir.toFile().deleteRecursively()
@@ -509,10 +533,6 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
                                     swallowedLog.warn("projectRoutes: {}", e.message)
                                     /* skip unreadable config */
                                 }
-                            } else if (logDir.name == projectName) {
-                                // No config.json but directory name matches — delete it.
-                                logDir.toFile().deleteRecursively()
-                                deletedLogDirs.add(logDir.name)
                             }
                         }
                     }
@@ -530,7 +550,7 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
         var deletedWorkspace = false
         if (deleteWorkspace) {
             try {
-                val projectWorkspace = call.currentUserWorkspaceRoot().resolve(projectName)
+                val projectWorkspace = workspaceRootFor(instance).resolve(projectName)
                 if (projectWorkspace.isDirectory()) {
                     projectWorkspace.toFile().deleteRecursively()
                     deletedWorkspace = true
@@ -547,22 +567,13 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
         // ON DELETE CASCADE.
         var deletedAgentSessions = 0
         if (deleteAgentSessions) {
-            val instance = call.instanceHeader()
-            // The instance must belong to the caller: the server authenticates
-            // to the daemon as the instance owner.
-            if (instance != null && !call.requireInstanceOwnership(instance))
-                return@delete
-            if (instance == null) {
-                errors.add("agent sessions: no instance selected — skipped")
-            } else {
-                try {
-                    withDaemonSession(daemonHost, daemonPort, instance) { dbClient ->
-                        deletedAgentSessions = AgentDatabaseClient(dbClient)
-                            .deleteSessionsByProject(projectName)
-                    }
-                } catch (e: Exception) {
-                    errors.add("agent sessions: ${e.message}")
+            try {
+                withDaemonSession(daemonHost, daemonPort, instance) { dbClient ->
+                    deletedAgentSessions = AgentDatabaseClient(dbClient)
+                        .deleteSessionsByProject(projectName)
                 }
+            } catch (e: Exception) {
+                errors.add("agent sessions: ${e.message}")
             }
         }
 
@@ -592,13 +603,13 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
      */
     get("/projects/{name}/programs") {
         if (!call.requireAuthenticated()) return@get
+        val (_, projectDirectory) = call.requireProjectRoot() ?: return@get
         val projectName = call.parameters["name"]
             ?: return@get call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing project name"))
         if (!isValidProjectName(projectName)) {
             return@get call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Invalid project name: $projectName"))
         }
 
-        val projectDirectory = call.currentUserGhidraProjectsRoot()
         val grpFile = projectDirectory.resolve("$projectName.gpr")
         val repFile = projectDirectory.resolve("$projectName.rep")
         if (!grpFile.isRegularFile() || !repFile.isDirectory()) {
@@ -631,13 +642,14 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
      */
     get("/projects/{name}/export_workspace") {
         if (!call.requireAuthenticated()) return@get
+        val (instance, _) = call.requireProjectRoot() ?: return@get
         val projectName = call.parameters["name"]
             ?: return@get call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing project name"))
         if (!isValidProjectName(projectName)) {
             return@get call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Invalid project name: $projectName"))
         }
 
-        val workspaceRoot = call.currentUserWorkspaceRoot()
+        val workspaceRoot = workspaceRootFor(instance)
         val projectWorkspace = workspaceRoot.resolve(projectName)
         if (!Files.exists(projectWorkspace) || !projectWorkspace.isDirectory()) {
             return@get call.respond(HttpStatusCode.NotFound, mapOf("error" to "No workspace found for project '$projectName'"))
@@ -714,11 +726,11 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
      */
     get("/projects/{name}/tree") {
         if (!call.requireAuthenticated()) return@get
+        val (_, projectDirectory) = call.requireProjectRoot() ?: return@get
         val name = call.parameters["name"].orEmpty()
         if (!isValidProjectName(name)) {
-            return@get call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Invalid project name"))
+            return@get call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Invalid project name: $name"))
         }
-        val projectDirectory = call.currentUserGhidraProjectsRoot()
         if (!projectDirectory.resolve("$name.gpr").isRegularFile() ||
             !projectDirectory.resolve("$name.rep").isDirectory()
         ) {
@@ -761,13 +773,14 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
 
     post("/projects/{name}/folders") {
         if (!call.requireAuthenticated()) return@post
+        val (_, root) = call.requireProjectRoot() ?: return@post
         val name = call.parameters["name"].orEmpty()
         if (!isValidProjectName(name)) {
             return@post call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Invalid project name"))
         }
         val req = call.receive<FolderRequest>()
         try {
-            ProjectPrograms.createFolder(name, call.currentUserGhidraProjectsRoot(), req.path, req.name)
+            ProjectPrograms.createFolder(name, root, req.path, req.name)
             call.respond(mapOf("status" to "ok"))
         } catch (e: IllegalArgumentException) {
             call.respond(HttpStatusCode.BadRequest, mapOf("error" to (e.message ?: "Cannot create folder")))
@@ -779,6 +792,7 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
 
     patch("/projects/{name}/entries") {
         if (!call.requireAuthenticated()) return@patch
+        val (_, root) = call.requireProjectRoot() ?: return@patch
         val name = call.parameters["name"].orEmpty()
         if (!isValidProjectName(name)) {
             return@patch call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Invalid project name"))
@@ -792,7 +806,6 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
             )
         }
         try {
-            val root = call.currentUserGhidraProjectsRoot()
             val result = if (req.targetFolder != null) {
                 mapOf(
                     "status" to "ok",
@@ -848,8 +861,9 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
             return@post call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Invalid source project"))
         }
         val instance = call.requireInstanceHeader() ?: return@post
+        val root = ghidraProjectsRootFor(instance)
+        val workspaceRoot = workspaceRootFor(instance).toString()
         try {
-            val root = call.currentUserGhidraProjectsRoot()
             val path = ProjectPrograms.transferAcross(
                 sourceProject = req.fromProject,
                 sourceDirectory = root,
@@ -863,13 +877,13 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
             // keeps pointing at a project that no longer holds its program.
             if (req.move) {
                 ProgramWorkspace.move(
-                    ProgramWorkspace.dir(ConfigManager.mainConf.workspaceRoot, req.fromProject, req.path),
-                    ProgramWorkspace.dir(ConfigManager.mainConf.workspaceRoot, targetProject, path),
+                    ProgramWorkspace.dir(workspaceRoot, req.fromProject, req.path),
+                    ProgramWorkspace.dir(workspaceRoot, targetProject, path),
                 )
             } else if (req.withWorkspace) {
                 ProgramWorkspace.copy(
-                    ProgramWorkspace.dir(ConfigManager.mainConf.workspaceRoot, req.fromProject, req.path),
-                    ProgramWorkspace.dir(ConfigManager.mainConf.workspaceRoot, targetProject, path),
+                    ProgramWorkspace.dir(workspaceRoot, req.fromProject, req.path),
+                    ProgramWorkspace.dir(workspaceRoot, targetProject, path),
                 )
             }
             val migrated = if (req.move) {
@@ -892,6 +906,7 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
     /** Copy an entry (program or folder, recursively) into another folder. */
     post("/projects/{name}/entries/copy") {
         if (!call.requireAuthenticated()) return@post
+        val (_, root) = call.requireProjectRoot() ?: return@post
         val name = call.parameters["name"].orEmpty()
         if (!isValidProjectName(name)) {
             return@post call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Invalid project name"))
@@ -900,7 +915,7 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
         try {
             val path = ProjectPrograms.copyEntry(
                 name,
-                call.currentUserGhidraProjectsRoot(),
+                root,
                 req.path,
                 req.targetFolder,
             )
@@ -915,6 +930,7 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
 
     delete("/projects/{name}/entries") {
         if (!call.requireAuthenticated()) return@delete
+        val (instance, root) = call.requireProjectRoot() ?: return@delete
         val name = call.parameters["name"].orEmpty()
         if (!isValidProjectName(name)) {
             return@delete call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Invalid project name"))
@@ -924,11 +940,11 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
             return@delete call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing path"))
         }
         try {
-            ProjectPrograms.deleteEntry(name, call.currentUserGhidraProjectsRoot(), path)
+            ProjectPrograms.deleteEntry(name, root, path)
             // The program is gone from Ghidra; its files follow. Failing here is reported, not
             // thrown: there is nothing left to roll back to.
             val removed = ProgramWorkspace.delete(
-                ConfigManager.mainConf.workspaceRoot, name, path)
+                workspaceRootFor(instance).toString(), name, path)
             call.respond(mapOf("status" to "ok", "workspaceRemoved" to removed))
         } catch (e: IllegalArgumentException) {
             call.respond(HttpStatusCode.BadRequest, mapOf("error" to (e.message ?: "Cannot delete")))
@@ -947,6 +963,8 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
      */
     post("/projects/{name}/programs/copy") {
         if (!call.requireAuthenticated()) return@post
+        val (instance, root) = call.requireProjectRoot() ?: return@post
+        val workspaceRoot = workspaceRootFor(instance).toString()
         val targetProject = call.parameters["name"]
             ?: return@post call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing project name"))
         if (!isValidProjectName(targetProject)) {
@@ -967,7 +985,7 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
                 sourceProject = req.fromProject,
                 programName = req.programName,
                 targetProject = targetProject,
-                projectDirectory = call.currentUserGhidraProjectsRoot(),
+                projectDirectory = root,
                 asName = req.asName,
             )
             if (req.withWorkspace) {
@@ -975,8 +993,8 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
                 val targetPath = listOf(outcome.target.trim('/'), outcome.program.trim('/'))
                     .filter { it.isNotEmpty() }.joinToString("/")
                 ProgramWorkspace.copy(
-                    ProgramWorkspace.dir(ConfigManager.mainConf.workspaceRoot, req.fromProject, sourcePath),
-                    ProgramWorkspace.dir(ConfigManager.mainConf.workspaceRoot, targetProject, targetPath),
+                    ProgramWorkspace.dir(workspaceRoot, req.fromProject, sourcePath),
+                    ProgramWorkspace.dir(workspaceRoot, targetProject, targetPath),
                 )
             }
             call.respond(mapOf(
@@ -1043,17 +1061,17 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
             // language updates it), so the same file is not detected from scratch again.
             val outcome = ProjectPrograms.importProgram(
                 projectName = targetProject,
-                projectDirectory = call.currentUserGhidraProjectsRoot(),
+                projectDirectory = ghidraProjectsRootFor(instance),
                 source = binaryFile,
                 folder = req.folder,
                 asName = req.asName?.takeIf { it.isNotBlank() } ?: originalName,
                 binaryId = binaryId,
                 languageId = req.languageId?.takeIf { it.isNotBlank() }
-                    ?: binary.arch?.takeIf { it.isNotBlank() },
+                    ?: binary.arch.recordedSetting(),
                 compilerSpecId = req.compilerSpecId?.takeIf { it.isNotBlank() }
-                    ?: binary.compilerSpec?.takeIf { it.isNotBlank() },
+                    ?: binary.compilerSpec.recordedSetting(),
                 format = req.format?.takeIf { it.isNotBlank() }
-                    ?: binary.format?.takeIf { it.isNotBlank() },
+                    ?: binary.format.recordedSetting(),
                 baseAddress = req.baseAddress?.takeIf { it.isNotBlank() },
             )
             // What the loader decided is the authoritative metadata for the file:
@@ -1093,6 +1111,7 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
      */
     get("/projects/{name}/program") {
         if (!call.requireAuthenticated()) return@get
+        val (_, root) = call.requireProjectRoot() ?: return@get
         val projectName = call.parameters["name"]
             ?: return@get call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing project name"))
         if (!isValidProjectName(projectName)) {
@@ -1105,7 +1124,7 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
 
         try {
             val description = ProjectPrograms.describeProgram(
-                projectName, call.currentUserGhidraProjectsRoot(), path,
+                projectName, root, path,
             )
             call.respond(
                 mapOf(
@@ -1146,7 +1165,7 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
         }
 
         try {
-            val root = call.currentUserGhidraProjectsRoot()
+            val root = ghidraProjectsRootFor(instance)
             val before = ProjectPrograms.describeProgram(projectName, root, req.path)
             val recordedId = before.binaryId
                 ?: throw IllegalArgumentException(
@@ -1215,7 +1234,7 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
             )
         }
 
-        val projectDirectory = call.currentUserGhidraProjectsRoot()
+        val (_, projectDirectory) = call.requireProjectRoot() ?: return@get
         Files.createDirectories(projectDirectory)
 
         val markerFile = projectDirectory.resolve("$projectName.gpr").toFile()
@@ -1304,7 +1323,7 @@ fun Route.projectRoutes(daemonHost: String, daemonPort: Int) {
         // The instance must belong to the caller: the server authenticates to
         // the daemon as the instance owner.
         if (!call.requireInstanceOwnership(instance)) return@post
-        val projectDirectory = call.currentUserGhidraProjectsRoot()
+        val projectDirectory = ghidraProjectsRootFor(instance)
         Files.createDirectories(projectDirectory)
 
         var garTemp: Path? = null

@@ -75,6 +75,16 @@ annotation class RequireProperty<T>(val propertyName: String, val optional: Bool
 annotation class RequireDependency(val dependencies: Array<String>)
 
 /**
+ * Restrict a module to programs whose Ghidra language id matches [pattern] (a full regex).
+ *
+ * The framework checks the opened program before starting the module, so every run path
+ * (interactive, Plan, module chain) refuses a wrong architecture with a clear error.
+ */
+@Target(AnnotationTarget.CLASS)
+@Retention(AnnotationRetention.RUNTIME)
+annotation class RequiresLanguage(val pattern: String)
+
+/**
  * PureDependency: Any subclass of `AutoProcess` with this annotation will skip its process, which means that
  * this class can only import something dynamically for other tasks to use
  */

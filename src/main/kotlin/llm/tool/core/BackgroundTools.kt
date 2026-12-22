@@ -1,6 +1,7 @@
 package org.iotsplab.akiba.llm.tool.core
 
 import java.net.URI
+import java.net.URLEncoder
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
@@ -9,10 +10,13 @@ import java.nio.file.Path
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import org.apache.logging.log4j.LogManager
 import org.iotsplab.akiba.llm.agent.stream.StreamingChunkPusher
 import org.iotsplab.akiba.utils.AkibaJson
@@ -21,9 +25,9 @@ import org.iotsplab.akiba.utils.InternalToken
 /**
  * One tool call that was started behind its turn.
  *
- * [status] is [RUNNING] until the call returns, then [DONE] or [FAILED]. The result itself is
- * not kept in full here: the UI only needs enough to say what happened, and the full text goes
- * to the agent's mailbox.
+ * [status] is [RUNNING] until the call returns, then [DONE], [FAILED] or [CANCELLED]. The
+ * result itself is not kept in full here: the UI only needs enough to say what happened, and
+ * the full text goes to the agent's mailbox.
  */
 data class BackgroundToolTask(
     val id: String,
@@ -43,6 +47,7 @@ data class BackgroundToolTask(
         const val RUNNING = "running"
         const val DONE = "done"
         const val FAILED = "failed"
+        const val CANCELLED = "cancelled"
     }
 }
 
@@ -62,6 +67,12 @@ object BackgroundTools {
 
     private val tasks = ConcurrentHashMap<String, BackgroundToolTask>()
     private val work = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /** Running jobs in this JVM, so a cancel request can interrupt the tool's thread. */
+    private val jobs = ConcurrentHashMap<String, kotlinx.coroutines.Job>()
+
+    /** Tasks a person asked to stop. On the server these are read by the worker that owns them. */
+    private val cancelRequests = ConcurrentHashMap.newKeySet<String>()
 
     /** Live output streamed by the running tool via [appendOutput]. */
     private val streamed = ConcurrentHashMap<String, StringBuilder>()
@@ -143,23 +154,46 @@ object BackgroundTools {
         }
         publish(task)
 
-        work.launch {
+        val job = work.launch(start = CoroutineStart.LAZY) {
             currentTask.set(task.id)
             val started = System.currentTimeMillis()
             var output = ""
             var failed = false
+            var cancelled = false
             try {
-                output = tool.safeExecute(args)
-                failed = isErrorOutput(tool.name, output)
+                output = runInterruptible { tool.safeExecute(args) }
+                if (cancelRequests.contains(task.id)) cancelled = true
+                if (!cancelled) failed = isErrorOutput(tool.name, output)
+            } catch (_: CancellationException) {
+                cancelled = true
+                output = stoppedOutput(task.id)
             } catch (e: Throwable) {
-                failed = true
-                output = "Tool '${tool.name}' execution error: ${e.message ?: e.javaClass.simpleName}"
+                if (cancelRequests.contains(task.id)) {
+                    cancelled = true
+                    output = stoppedOutput(task.id)
+                } else {
+                    failed = true
+                    output = "Tool '${tool.name}' execution error: ${e.message ?: e.javaClass.simpleName}"
+                }
             } finally {
                 currentTask.remove()
             }
+            if (cancelled) {
+                val text = output.trimEnd()
+                output = when {
+                    text.isBlank() -> stoppedOutput(task.id)
+                    text.contains("stopped", ignoreCase = true) ||
+                        text.contains("interrupted", ignoreCase = true) -> output
+                    else -> "$text\n\nThe user stopped this background task."
+                }
+            }
             if (target != null) ToolOutputFiles.save(target, output, workspace)
             val finished = task.copy(
-                status = if (failed) BackgroundToolTask.FAILED else BackgroundToolTask.DONE,
+                status = when {
+                    cancelled -> BackgroundToolTask.CANCELLED
+                    failed -> BackgroundToolTask.FAILED
+                    else -> BackgroundToolTask.DONE
+                },
                 finishedAt = System.currentTimeMillis(),
                 durationMs = System.currentTimeMillis() - started,
                 resultSummary = output.take(SUMMARY_CHARS),
@@ -169,6 +203,8 @@ object BackgroundTools {
             finalOutputs[finished.id] = output.take(MAX_OUTPUT_CHARS)
             streamed.remove(finished.id)
             targets.remove(finished.id)
+            jobs.remove(finished.id)
+            cancelRequests.remove(finished.id)
             publish(finished)
             try {
                 onFinish(finished, output)
@@ -177,7 +213,110 @@ object BackgroundTools {
             }
             prune()
         }
+        jobs[task.id] = job
+        job.start()
+        watchForCancel(task.id)
         return task
+    }
+
+    /**
+     * Ask the task to stop. A local task's thread is interrupted (the same best-effort contract
+     * as [ToolRunner.interrupt]); for a worker-owned task the server keeps the request and the
+     * worker's watcher picks it up on its next poll.
+     */
+    fun requestCancel(taskId: String): Boolean {
+        val task = findTask(null, taskId) ?: return false
+        if (task.finishedAt != null) return false
+        cancelRequests.add(task.id)
+        jobs[task.id]?.cancel()
+        return true
+    }
+
+    /** Keep what the tool already streamed when the person stops it, and say it was stopped. */
+    private fun stoppedOutput(taskId: String): String {
+        val note = "The user stopped this background task."
+        val partial = streamed[taskId]?.let { buffer -> synchronized(buffer) { buffer.toString() } }
+            .orEmpty().trimEnd()
+        return when {
+            partial.isBlank() -> note
+            partial.contains(note) -> partial
+            else -> "$partial\n\n$note"
+        }
+    }
+
+    /** True once someone asked to stop [taskId]. */
+    fun isCancelRequested(taskId: String): Boolean = cancelRequests.contains(taskId)
+
+    /**
+     * Server-side fallback for a stop request whose worker never answers (a worker that was
+     * restarted or died leaves its mirrored task 'running' forever). The cancel request stays
+     * in place so a worker that is merely slow can still pick it up if it comes back.
+     */
+    fun finishCancelledIfStillRunning(taskId: String): Boolean {
+        val current = tasks[taskId] ?: return false
+        if (current.finishedAt != null || current.status != BackgroundToolTask.RUNNING) return false
+        val finished = current.copy(
+            status = BackgroundToolTask.CANCELLED,
+            finishedAt = System.currentTimeMillis(),
+            durationMs = System.currentTimeMillis() - current.startedAt,
+            resultSummary = "Stopped by user",
+            error = null,
+        )
+        tasks[taskId] = finished
+        streamed.remove(taskId)
+        targets.remove(taskId)
+        jobs.remove(taskId)
+        return true
+    }
+
+    private fun findTask(sessionId: String?, taskId: String): BackgroundToolTask? =
+        tasks[taskId]?.takeIf { sessionId == null || it.sessionId == sessionId }
+            ?: tasks.values.firstOrNull {
+                it.id.startsWith(taskId) && (sessionId == null || it.sessionId == sessionId)
+            }
+
+    /**
+     * Worker-side watcher: the task lives in this JVM, but the Stop button talks to the server.
+     * Ask the server periodically until it says this task was cancelled. The loop ends when
+     * the task finishes or the request arrives; the extra HTTP call is only for background
+     * tasks, not ordinary turns.
+     */
+    private fun watchForCancel(taskId: String) {
+        val port = StreamingChunkPusher.pushPort() ?: return
+        Thread({
+            while (true) {
+                val current = tasks[taskId] ?: return@Thread
+                if (current.finishedAt != null) return@Thread
+                if (serverCancelRequested(port, taskId)) {
+                    requestCancel(taskId)
+                    return@Thread
+                }
+                try {
+                    Thread.sleep(700)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+            }
+        }, "bg-cancel-watch-${taskId.take(8)}").apply { isDaemon = true; start() }
+    }
+
+    private fun serverCancelRequested(port: Int, taskId: String): Boolean = try {
+        val instance = System.getenv("AKIBA_MANUAL_AGENT_INSTANCE")
+            ?.takeIf { it.isNotBlank() } ?: "akiba-instance"
+        val builder = HttpRequest.newBuilder()
+            .uri(
+                URI.create(
+                    "http://127.0.0.1:$port/api/agent/internal/background-tools/cancel" +
+                        "?taskId=${URLEncoder.encode(taskId, "UTF-8")}"
+                )
+            )
+            .header("X-Akiba-Instance", instance)
+            .timeout(Duration.ofSeconds(2))
+        InternalToken.readOrNull()?.let { builder.header(InternalToken.HEADER, it) }
+        val response = http.send(builder.GET().build(), HttpResponse.BodyHandlers.ofString())
+        response.statusCode() == 200 && response.body().contains("\"cancel\":true")
+    } catch (_: Exception) {
+        false
     }
 
     /** Tasks known to this process, oldest first; all sessions when [sessionId] is null. */
@@ -194,20 +333,22 @@ object BackgroundTools {
         // A finished update must not be regressed by an older "running" one arriving late.
         if (previous != null && previous.finishedAt != null && task.finishedAt == null) return
         tasks[task.id] = task
+        if (task.finishedAt != null) cancelRequests.remove(task.id)
+    }
+
+    private fun forget(taskId: String) {
+        tasks.remove(taskId)
+        finalOutputs.remove(taskId)
+        streamed.remove(taskId)
+        targets.remove(taskId)
+        cancelRequests.remove(taskId)
     }
 
     /** Hide one finished task from the list (a running task cannot be dismissed). */
     fun removeFinished(sessionId: String?, taskId: String): Boolean {
-        val task = tasks[taskId]?.takeIf { sessionId == null || it.sessionId == sessionId }
-            ?: tasks.values.firstOrNull {
-                it.id.startsWith(taskId) && (sessionId == null || it.sessionId == sessionId)
-            }
-            ?: return false
+        val task = findTask(sessionId, taskId) ?: return false
         if (task.finishedAt == null) return false
-        tasks.remove(task.id)
-        finalOutputs.remove(task.id)
-        streamed.remove(task.id)
-        targets.remove(task.id)
+        forget(task.id)
         return true
     }
 
@@ -216,33 +357,18 @@ object BackgroundTools {
         val finished = tasks.values.filter {
             it.finishedAt != null && (sessionId == null || it.sessionId == sessionId)
         }
-        finished.forEach { task ->
-            tasks.remove(task.id)
-            finalOutputs.remove(task.id)
-            streamed.remove(task.id)
-            targets.remove(task.id)
-        }
+        finished.forEach { task -> forget(task.id) }
         return finished.size
     }
 
     private fun prune() {
         val cutoff = System.currentTimeMillis() - KEEP_FINISHED_MS
         val stale = tasks.values.filter { it.finishedAt != null && it.finishedAt < cutoff }
-        stale.forEach { task ->
-            tasks.remove(task.id)
-            finalOutputs.remove(task.id)
-            streamed.remove(task.id)
-            targets.remove(task.id)
-        }
+        stale.forEach { task -> forget(task.id) }
         val finished = tasks.values.filter { it.finishedAt != null }
             .sortedByDescending { it.finishedAt }
         if (finished.size > MAX_FINISHED_TASKS) {
-            finished.drop(MAX_FINISHED_TASKS).forEach { task ->
-                tasks.remove(task.id)
-                finalOutputs.remove(task.id)
-                streamed.remove(task.id)
-                targets.remove(task.id)
-            }
+            finished.drop(MAX_FINISHED_TASKS).forEach { task -> forget(task.id) }
         }
     }
 

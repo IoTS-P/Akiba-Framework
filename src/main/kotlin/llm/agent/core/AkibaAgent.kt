@@ -122,9 +122,6 @@ class AkibaAgent(
      */
     sessionId: String? = null,
 
-    /** Whether to inject memory context into the system prompt. */
-    val enrichSystemPromptWithMemory: Boolean = true,
-
     /** Whether to audit tool calls to the database. */
     val auditToolCalls: Boolean = true,
 
@@ -582,7 +579,6 @@ class AkibaAgent(
             sessionId = sessionId,
             systemPrompt = systemPrompt,
             maxIterations = maxIterations,
-            enrichSystemPromptWithMemory = enrichSystemPromptWithMemory,
             auditToolCalls = auditToolCalls,
             logger = logger,
             transcript = transcript,

@@ -270,7 +270,7 @@ internal fun Route.agentHumanRoutes(daemonHost: String, daemonPort: Int) {
                         runCatching {
                             ProjectPrograms.ensureProgramIdentity(
                                 project,
-                                call.currentUserGhidraProjectsRoot(),
+                                ghidraProjectsRootFor(instance),
                                 targetProgram,
                             )
                         }.getOrNull()
@@ -323,6 +323,40 @@ internal fun Route.agentHumanRoutes(daemonHost: String, daemonPort: Int) {
         call.respond(mapOf("tasks" to tasks))
     }
 
+    // Ask a running background task to stop. The public call records the wish in the
+    // server's registry; the worker that owns the task polls the internal endpoint below
+    // and interrupts it. A finished task is history, not something to cancel.
+    post("/agent/background-tools/cancel") {
+        if (!call.requireAuthenticated()) return@post
+        val instance = call.requireInstanceHeader() ?: return@post
+        if (instance.isBlank()) {
+            call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing instance header"))
+            return@post
+        }
+        val sessionId = call.request.queryParameters["sessionId"]?.takeIf { it.isNotBlank() }
+            ?: return@post call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing sessionId"))
+        val taskId = call.request.queryParameters["taskId"]?.takeIf { it.isNotBlank() }
+            ?: return@post call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing taskId"))
+        val task = org.iotsplab.akiba.llm.tool.core.BackgroundTools.list(sessionId)
+            .firstOrNull { it.id == taskId || it.id.startsWith(taskId) }
+            ?: return@post call.respond(HttpStatusCode.NotFound, mapOf("error" to "No such background task"))
+        if (task.finishedAt != null || task.status != org.iotsplab.akiba.llm.tool.core.BackgroundToolTask.RUNNING) {
+            return@post call.respond(
+                HttpStatusCode.Conflict,
+                mapOf("error" to "Background task is no longer running"),
+            )
+        }
+        org.iotsplab.akiba.llm.tool.core.BackgroundTools.requestCancel(task.id)
+        // The worker polls the internal endpoint within a second. If it is gone (or the run
+        // ignores interrupts), settle the row after a short grace period instead of leaving
+        // 'Stopping…' on screen forever.
+        backgroundCancelScope.launch {
+            delay(5_000)
+            org.iotsplab.akiba.llm.tool.core.BackgroundTools.finishCancelledIfStillRunning(task.id)
+        }
+        call.respond(mapOf("taskId" to task.id, "requested" to true))
+    }
+
     // Remove one finished task (taskId) or all finished tasks for the conversation.
     // Running tasks are never removed this way.
     delete("/agent/background-tools") {
@@ -367,7 +401,7 @@ internal fun Route.agentHumanRoutes(daemonHost: String, daemonPort: Int) {
             }
         }.getOrNull() ?: "manual-agent-${sessionId.take(8)}"
         val root = org.iotsplab.akiba.managers.WorkspacePaths.sessionRoot(
-            org.iotsplab.akiba.managers.ConfigManager.mainConf.workspaceRoot,
+            workspaceRootFor(instance).toString(),
             project,
             sessionId,
         )
@@ -427,6 +461,20 @@ internal fun Route.agentHumanRoutes(daemonHost: String, daemonPort: Int) {
         }
     }
 
+    // Internal: a worker asks whether the person pressed Stop for one of its background tasks.
+    get("/agent/internal/background-tools/cancel") {
+        val instance = call.requireInstanceHeader() ?: return@get
+        if (instance.isBlank()) {
+            call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing instance header"))
+            return@get
+        }
+        val taskId = call.request.queryParameters["taskId"]?.takeIf { it.isNotBlank() }
+            ?: return@get call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing taskId"))
+        call.respond(
+            mapOf("cancel" to org.iotsplab.akiba.llm.tool.core.BackgroundTools.isCancelRequested(taskId))
+        )
+    }
+
     // ------ Internal: a worker mirrors one background task here -------------
     post("/agent/internal/background-tool") {
         val instance = call.requireInstanceHeader() ?: return@post
@@ -466,6 +514,7 @@ internal fun Route.agentHumanRoutes(daemonHost: String, daemonPort: Int) {
 /** Pending "wake after this turn ends" checks, one per conversation. */
 private val pendingBackgroundWakes = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 private val backgroundWakeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+private val backgroundCancelScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
 /**
  * Queue a follow-up turn for a conversation whose background task just finished.
@@ -533,7 +582,9 @@ private suspend fun enqueueBackgroundWake(
         systemPrompt = withCommonAgentRules(DEFAULT_AGENT_SYSTEM_PROMPT),
         username = username,
         programName = info.currentProgram,
+        binaryId = info.binaryId?.toLong(),
         llm = llm,
+        instance = instance,
     )
     // Mark the session running before queueing so the UI shows the wake turn; the worker
     // parks it back to closed when the turn ends.

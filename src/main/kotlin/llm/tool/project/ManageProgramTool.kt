@@ -139,7 +139,8 @@ private suspend fun runManageProgram(parent: AgentModule, args: Map<String, Any?
     }
 }
 
-private fun projectsRoot(): Path = Path.of("ghidra_projects").toAbsolutePath().normalize()
+private fun projectsRoot(): Path =
+    Path.of(ConfigManager.projectConf.projectRoot).toAbsolutePath().normalize()
 
 /** The conversation's project, unless the call names one. */
 private suspend fun projectOf(parent: AgentModule, args: Map<String, Any?>): String? {

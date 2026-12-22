@@ -577,7 +577,6 @@ private fun spawnFreeform(
                     toolRegistry = childRegistry,
                     maxIterations = maxIter,
                     sessionId = handle.sessionId,
-                    enrichSystemPromptWithMemory = true,
                     auditToolCalls = true,
                     strategy = ReActStrategy(),
                     contextLength = ModelContextWindows.resolve(

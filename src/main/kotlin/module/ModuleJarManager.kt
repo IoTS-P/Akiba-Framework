@@ -354,12 +354,33 @@ object ModuleJarManager {
     // ── Upload / install ──────────────────────────────────────────
 
     /**
+     * Find an installed module that an upload would replace or shadow: either the same
+     * `Main-Class` (including a public module) or a private jar with the same file name.
+     * Returns null when the upload is new.
+     */
+    fun findConflict(
+        username: String,
+        jarPath: Path,
+        preferredFileName: String? = null,
+    ): ModuleEntry? {
+        val mainClassName = validateJarAndGetMainClass(jarPath)
+        val originalName = (preferredFileName ?: jarPath.fileName.toString())
+            .replace('\\', '/')
+            .substringAfterLast('/')
+        return listModules(username).firstOrNull { entry ->
+            entry.mainClassName == mainClassName ||
+                (entry.owner == username && entry.jarFileName == originalName)
+        }
+    }
+
+    /**
      * Validate and install a module jar for [username]: the file must be within
      * the size limit, be a valid jar with a `Main-Class` manifest attribute, and
      * that class must extend [AkibaModule].
      *
      * The jar is saved to `modules/<username>/<originalFileName>`, overwriting
-     * any jar of the same name.
+     * any jar of the same name. When [overwrite] is true, other private jars of
+     * the same module are removed so the library keeps one user-owned copy.
      *
      * @return The installed [ModuleEntry].
      * @throws IllegalArgumentException If validation fails.
@@ -368,6 +389,7 @@ object ModuleJarManager {
         username: String,
         jarPath: Path,
         preferredFileName: String? = null,
+        overwrite: Boolean = false,
     ): ModuleEntry {
         if (!jarPath.exists()) {
             throw IllegalArgumentException("Uploaded jar file not found")
@@ -421,7 +443,24 @@ object ModuleJarManager {
             throw IllegalArgumentException("Invalid target path")
         }
 
+        val previousPrivate = if (overwrite) {
+            listModules(username)
+                .filter {
+                    it.owner == username &&
+                        it.mainClassName == mainClassName &&
+                        it.jarFileName != originalName
+                }
+                .map { Path.of(it.jarPath) }
+                .filter { old -> old.startsWith(userDir) && Files.isRegularFile(old) }
+        } else {
+            emptyList()
+        }
+
         Files.copy(jarPath, target, StandardCopyOption.REPLACE_EXISTING)
+        previousPrivate.forEach { old ->
+            runCatching { Files.deleteIfExists(old) }
+                .onSuccess { org.iotsplab.akiba.utils.ProcedureArgumentsDeserializer.forgetModuleJar(old) }
+        }
         logger.info("Installed module jar '$mainClassName' for user '$username' at ${target.fileName}")
 
         // Refresh the module registry so the new jar is discoverable, then reload
@@ -505,10 +544,13 @@ object ModuleJarManager {
     // ── Delete ────────────────────────────────────────────────────
 
     /**
-     * Delete a private module jar owned by [username].
+     * Delete a module jar: the caller's private copy when present, otherwise the public jar
+     * directly under `modules/`. If a private jar shadows a public jar with the same name,
+     * one delete removes the private override and the next one removes the public jar.
      *
-     * Only private modules under `modules/<username>/` can be deleted.
-     * Public modules (directly in `modules/`) are not deletable via this API.
+     * Akiba serves one operator per deployment, so removing a public module is allowed.
+     * The jar is also removed from the dynamic resolver and its class loader is rebuilt so a
+     * deleted module cannot keep resolving through a stale cache.
      *
      * @param jarFileName The jar file name to delete (e.g. `MyModule.jar`).
      * @throws IllegalArgumentException If the file doesn't exist or path traversal is detected.
@@ -521,16 +563,19 @@ object ModuleJarManager {
         }
 
         val userDir = userModulesDir(username)
-        val target = userDir.resolve(jarFileName).toAbsolutePath().normalize()
-        if (!target.startsWith(userDir)) {
-            throw IllegalArgumentException("Invalid path")
-        }
-        if (!target.exists()) {
-            throw IllegalArgumentException("Module '$jarFileName' not found")
+        val privateTarget = userDir.resolve(jarFileName).toAbsolutePath().normalize()
+        val publicTarget = modulesRoot.resolve(jarFileName).toAbsolutePath().normalize()
+        val target = when {
+            privateTarget.startsWith(userDir) && Files.isRegularFile(privateTarget) -> privateTarget
+            publicTarget.startsWith(modulesRoot) && Files.isRegularFile(publicTarget) -> publicTarget
+            else -> throw IllegalArgumentException(
+                "Module '$jarFileName' not found in your private modules or the public library"
+            )
         }
 
         Files.delete(target)
-        logger.info("Deleted module jar '$jarFileName' for user '$username'")
+        logger.info("Deleted module jar '{}' from {}", jarFileName, target)
+        org.iotsplab.akiba.utils.ProcedureArgumentsDeserializer.forgetModuleJar(target)
 
         // Refresh the module registry and recompute saved health, since deleting a module
         // may break every module that depended on it.

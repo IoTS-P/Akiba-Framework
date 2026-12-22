@@ -231,7 +231,6 @@ class AgentBuilder {
     // ---- Agent parameters ------------------------------------------------
 
     private var maxIter: Int = 10
-    private var enrich: Boolean = true
     private var audit: Boolean = true
     private var agentStrategy: AgentStrategy = ReActStrategy()
     private var duplicateDetector: ToolResultDuplicateDetector? = null
@@ -255,11 +254,6 @@ class AgentBuilder {
     /** Set the maximum iteration limit. */
     fun maxIterations(n: Int) {
         maxIter = n
-    }
-
-    /** Whether to enrich the system prompt with memory context. */
-    fun enrichSystemPrompt(value: Boolean) {
-        enrich = value
     }
 
     /** Whether to audit tool calls to the database. */
@@ -442,7 +436,6 @@ class AgentBuilder {
             toolRegistry = toolRegistry,
             maxIterations = maxIter,
             sessionId = sessionId,
-            enrichSystemPromptWithMemory = enrich,
             auditToolCalls = audit,
             strategy = agentStrategy,
             contextLength = contextLength,

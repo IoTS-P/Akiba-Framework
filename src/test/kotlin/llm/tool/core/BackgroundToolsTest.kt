@@ -133,4 +133,55 @@ class BackgroundToolsTest {
         assertEquals(BackgroundToolTask.FAILED, done.status)
         assertTrue(done.error?.contains("boom") == true, "error text should say why: ${done.error}")
     }
+
+    @Test
+    fun `a stale running task is settled when its worker does not answer`() {
+        val id = "stale-${System.nanoTime()}"
+        val started = System.currentTimeMillis()
+        BackgroundTools.upsert(
+            BackgroundToolTask(id = id, sessionId = "session-stale", toolName = "run_plan",
+                argsSummary = "stale", startedAt = started)
+        )
+        assertTrue(BackgroundTools.requestCancel(id))
+        assertTrue(BackgroundTools.finishCancelledIfStillRunning(id))
+        val settled = BackgroundTools.list("session-stale").first { it.id == id }
+        assertEquals(BackgroundToolTask.CANCELLED, settled.status)
+        assertNotNull(settled.finishedAt)
+        assertEquals("Stopped by user", settled.resultSummary)
+        assertFalse(BackgroundTools.finishCancelledIfStillRunning(id), "a finished task is not settled twice")
+        BackgroundTools.removeFinished("session-stale", id)
+    }
+
+    @Test
+    fun `a running background call can be stopped by the user`() {
+        val started = CountDownLatch(1)
+        val finished = AtomicReference<BackgroundToolTask>()
+        val latch = CountDownLatch(1)
+        val tool = Tool(name = "long_sleep", description = "sleeps until interrupted") {
+            BackgroundTools.appendOutput("working\n")
+            started.countDown()
+            try {
+                Thread.sleep(30_000)
+            } catch (_: InterruptedException) {
+                // A tool that cleans up on interrupt returns normally; the registry still
+                // records the task as cancelled, not as done.
+            }
+            "after sleep"
+        }
+
+        val task = BackgroundTools.launch("session-cancel", tool, emptyMap()) { t, _ ->
+            finished.set(t)
+            latch.countDown()
+        }
+
+        assertTrue(started.await(5, TimeUnit.SECONDS), "the tool never started")
+        assertTrue(BackgroundTools.requestCancel(task.id), "stop should be accepted while running")
+        assertTrue(latch.await(5, TimeUnit.SECONDS), "the cancelled task never settled")
+        val done = assertNotNull(finished.get())
+        assertEquals(BackgroundToolTask.CANCELLED, done.status)
+        assertTrue(done.resultSummary?.contains("working") == true,
+            "streamed output should survive the stop: ${done.resultSummary}")
+        assertTrue(done.resultSummary?.contains("stopped") == true)
+        assertFalse(BackgroundTools.isCancelRequested(task.id), "the stop request is cleared on finish")
+    }
 }

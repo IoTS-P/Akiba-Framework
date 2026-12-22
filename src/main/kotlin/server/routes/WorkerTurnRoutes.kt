@@ -21,6 +21,7 @@ data class TurnDto(
     val systemPrompt: String = "",
     val username: String = "",
     val programName: String? = null,
+    val binaryId: Long? = null,
     val llm: TurnLlmDto? = null,
 )
 
@@ -87,13 +88,13 @@ fun Route.workerTurnRoutes(broker: TurnBroker = ProjectWorkers.broker) {
         // Workers ask with a long wait: that is cheaper than polling in a tight loop and
         // still lets them notice a shutdown request promptly.
         val waitMs = call.request.queryParameters["waitMs"]?.toLongOrNull()?.coerceIn(0L, 30_000L) ?: 20_000L
-        val turn = withContext(Dispatchers.IO) { broker.next(project, waitMs) }
+        val turn = withContext(Dispatchers.IO) { broker.next(instance, project, waitMs) }
         call.respond(
             TurnNextResponse(
                 turn?.let {
                     TurnDto(
                         it.id, it.sessionId, it.programId, it.prompt, it.systemPrompt, it.username,
-                        it.programName, it.llm?.let { wire -> TurnLlmDto(wire.provider, wire.modelName, wire.apiKey, wire.baseUrl) },
+                        it.programName, it.binaryId, it.llm?.let { wire -> TurnLlmDto(wire.provider, wire.modelName, wire.apiKey, wire.baseUrl) },
                     )
                 },
             ),
@@ -130,7 +131,7 @@ fun Route.workerTurnRoutes(broker: TurnBroker = ProjectWorkers.broker) {
             call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Invalid payload: ${e.message}"))
             return@post
         }
-        val root = java.nio.file.Path.of("ghidra_projects").toAbsolutePath().normalize()
+        val root = ghidraProjectsRootFor(instance)
         val stored = withContext(Dispatchers.IO) {
             org.iotsplab.akiba.managers.ProjectIndex.replace(
                 req.project,

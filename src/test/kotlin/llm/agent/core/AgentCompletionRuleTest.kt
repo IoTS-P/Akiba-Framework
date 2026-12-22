@@ -86,7 +86,6 @@ class AgentCompletionRuleTest {
             sessionId = null,
             systemPrompt = "system",
             maxIterations = maxIterations,
-            enrichSystemPromptWithMemory = false,
             auditToolCalls = false,
         )
     }

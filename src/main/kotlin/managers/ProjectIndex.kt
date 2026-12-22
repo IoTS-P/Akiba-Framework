@@ -315,19 +315,24 @@ object ProjectIndex {
             logger.warn("Project index reconcile skipped: '{}' is not a directory", projectDirectory)
             return 0
         }
+        val base = projectDirectory.toAbsolutePath().normalize()
+        val prefix = base.toString().trimEnd('/') + "/"
         val live = try {
-            Files.newDirectoryStream(projectDirectory, "*.gpr").use { stream ->
-                stream.map { projectKey(it.fileName.toString().removeSuffix(".gpr"), projectDirectory) }
+            Files.newDirectoryStream(base, "*.gpr").use { stream ->
+                stream.map { projectKey(it.fileName.toString().removeSuffix(".gpr"), base) }
                     .toSet()
             }
         } catch (e: Exception) {
-            logger.warn("Project index reconcile cannot list '{}': {}", projectDirectory, e.message)
+            logger.warn("Project index reconcile cannot list '{}': {}", base, e.message)
             return 0
         }
         return try {
             val indexed = ServerDatabase.newConnection().use { conn ->
-                conn.createStatement().use { stmt ->
-                    stmt.executeQuery("SELECT DISTINCT project_dir FROM project_entries").use { rs ->
+                conn.prepareStatement(
+                    "SELECT DISTINCT project_dir FROM project_entries WHERE starts_with(project_dir, ?)"
+                ).use { stmt ->
+                    stmt.setString(1, prefix)
+                    stmt.executeQuery().use { rs ->
                         val dirs = mutableListOf<String>()
                         while (rs.next()) dirs += rs.getString(1)
                         dirs
@@ -351,6 +356,26 @@ object ProjectIndex {
             logger.warn("Project index reconcile failed: {}", e.message)
             0
         }
+    }
+
+    /**
+     * Reconcile every instance's project directory below [projectsRoot].
+     *
+     * Calling [reconcile] on the base root would see only the instance directories
+     * and mistake every nested project for a deleted one, so each instance root is
+     * reconciled on its own with its own path prefix.
+     */
+    fun reconcileAll(projectsRoot: Path): Int {
+        if (!Files.isDirectory(projectsRoot)) return 0
+        val dirs = try {
+            Files.list(projectsRoot).use { stream ->
+                stream.filter { Files.isDirectory(it) }.toList()
+            }
+        } catch (e: Exception) {
+            logger.warn("Project index reconcileAll cannot list '{}': {}", projectsRoot, e.message)
+            return 0
+        }
+        return dirs.sumOf { reconcile(it) }
     }
 
     /** Absolute path of the project itself; the identity of its index rows. */

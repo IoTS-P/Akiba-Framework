@@ -6,6 +6,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 /**
  * The guard is the only thing between a URL and the host filesystem, so every way out of the
@@ -80,5 +81,39 @@ class WorkspacePathsGuardTest {
         Files.createSymbolicLink(root.resolve("binary"), outside.resolve("inner"))
 
         assertNull(WorkspacePaths.resolveInside(root, "binary/secret"))
+    }
+
+    @Test
+    fun `the program workspace link is allowed only for the current program`() {
+        val root = session()
+        val program = Files.createTempDirectory("ws-program")
+        Files.writeString(program.resolve("out.txt"), "module output")
+        Files.createSymbolicLink(root.resolve(WorkspacePaths.PROGRAM_WORKSPACE_LINK), program)
+
+        val allowed = WorkspacePaths.resolveInside(
+            root, "program-workspace/out.txt", programWorkspaceRoot = program
+        )
+        assertNotNull(allowed)
+        assertEquals(root.resolve("program-workspace/out.txt").normalize(), allowed)
+
+        val other = Files.createTempDirectory("ws-other")
+        assertNull(
+            WorkspacePaths.resolveInside(root, "program-workspace/out.txt", programWorkspaceRoot = other),
+            "a link to another program must not be accepted",
+        )
+    }
+
+    @Test
+    fun `the program workspace link is retargeted when the program changes`() {
+        val root = Files.createTempDirectory("ws-session")
+        val first = Files.createTempDirectory("ws-program-a")
+        val second = Files.createTempDirectory("ws-program-b")
+
+        assertTrue(WorkspacePaths.ensureProgramWorkspaceLink(root, first))
+        assertEquals(first.toRealPath(), root.resolve(WorkspacePaths.PROGRAM_WORKSPACE_LINK).toRealPath())
+
+        assertTrue(WorkspacePaths.ensureProgramWorkspaceLink(root, second))
+        assertEquals(second.toRealPath(), root.resolve(WorkspacePaths.PROGRAM_WORKSPACE_LINK).toRealPath())
+        assertTrue(WorkspacePaths.isReservedName(WorkspacePaths.PROGRAM_WORKSPACE_LINK))
     }
 }

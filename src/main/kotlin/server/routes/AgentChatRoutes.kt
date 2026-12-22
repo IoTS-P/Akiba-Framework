@@ -7,6 +7,7 @@ import io.ktor.server.response.*
 import io.ktor.server.routing.*
 import java.nio.file.Files
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import org.iotsplab.akiba.data.database.AgentDatabaseClient
 import org.iotsplab.akiba.llm.agent.module.tool
@@ -41,10 +42,10 @@ internal fun Route.agentChatRoutes(daemonHost: String, daemonPort: Int) {
         // The worker opens the project from its config, so it has to be told the same
         // root the server uses. currentUserProjectDirectory() is empty here, which made
         // the worker create an empty project in the server's working directory.
-        val projectDirectory = call.currentUserGhidraProjectsRoot()
+        val projectDirectory = ghidraProjectsRootFor(instance)
         // Resolved here, not inside the finally block: the index is keyed by
         // this root and the call object must not be touched once responding.
-        val indexRoot = call.currentUserGhidraProjectsRoot()
+        val indexRoot = projectDirectory
         val serverPort = call.request.local.serverPort
 
         // Validate a requested model switch against the configured LLM
@@ -92,9 +93,10 @@ internal fun Route.agentChatRoutes(daemonHost: String, daemonPort: Int) {
             // What the turn reports as its program. The session's stored id is a guess
             // until the program has been resolved: this turn may be the one that binds it.
             var turnProgramId: String? = sessionInfo.currentProgramId
+            var turnBinaryId: Long? = sessionInfo.binaryId?.toLong()
             if (sessionInfo.binaryId == null && sessionInfo.projectName != null) {
                 val project = sessionInfo.projectName
-                val root = call.currentUserGhidraProjectsRoot()
+                val root = ghidraProjectsRootFor(instance)
                 val boundId = sessionInfo.currentProgramId
                 val bound = sessionInfo.currentProgram?.takeIf { it.isNotBlank() }
                 if (boundId != null) {
@@ -159,6 +161,13 @@ internal fun Route.agentChatRoutes(daemonHost: String, daemonPort: Int) {
                         ProjectPrograms.ensureProgramIdentity(sessionInfo.projectName!!, indexRoot, program)
                     }.getOrNull()
                 }
+                // The index already links this program to its binary row; pass that id so
+                // run_module defaults to the imported binary even for a session opened by path.
+                runCatching {
+                    ProjectIndex.entries(sessionInfo.projectName!!, indexRoot)
+                        .firstOrNull { it.path == program }
+                        ?.binaryId
+                }.getOrNull()?.let { turnBinaryId = it }
                 if (programId != null) {
                     turnProgramId = programId
                     // Bind the session to what this turn actually opens; the
@@ -175,6 +184,12 @@ internal fun Route.agentChatRoutes(daemonHost: String, daemonPort: Int) {
                 }
             }
 
+            // The worker turn, its bookkeeping and the stream terminal state are
+            // independent of the browser's HTTP connection: switching instance or
+            // closing the page aborts the request, and cancelling this block on that
+            // disconnect used to mark a still-running turn as failed.  NonCancellable
+            // keeps the turn alive to completion; only an explicit /cancel-chat stops it.
+            withContext(NonCancellable) blk@{
             val workerConfig = createManualAgentConfig(
                 sessionInfo = sessionInfo,
                 instanceName = instance,
@@ -200,6 +215,7 @@ internal fun Route.agentChatRoutes(daemonHost: String, daemonPort: Int) {
                         // carries the message, so the worker never calls back for details.
                         ResidentWorkers.ensure(lockedProject, workerConfig, serverPort, instance)
                         runPooledTurn(
+                            instance = instance,
                             project = lockedProject,
                             sessionId = id,
                             programId = turnProgramId,
@@ -207,6 +223,7 @@ internal fun Route.agentChatRoutes(daemonHost: String, daemonPort: Int) {
                             systemPrompt = systemPrompt + noProgramNotice,
                             username = call.currentUsernameOrDefault(),
                             programName = programName,
+                            binaryId = turnBinaryId,
                             llm = workerConfig.llm,
                         )
                     } else {
@@ -280,24 +297,37 @@ internal fun Route.agentChatRoutes(daemonHost: String, daemonPort: Int) {
                 val reason = workerError?.let { "The agent worker stopped before replying ($it)." }
                     ?: "The agent produced no reply."
                 markManualChatFailed(daemonHost, daemonPort, instance, id, reason)
-                return@post call.respond(
-                    HttpStatusCode.BadGateway,
-                    mapOf("error" to reason)
-                )
+                runCatching {
+                    call.respond(
+                        HttpStatusCode.BadGateway,
+                        mapOf("error" to reason)
+                    )
+                }
+                return@blk
             }
 
-            call.respond(ChatResponse(
-                sessionId = id,
-                userMessage = userMsg.toMessageResponse(),
-                assistantMessage = asstMsg.toMessageResponse(),
-                iterations = 1,
-                tokenUsage = mapOf(
-                    "input" to (asstMsg.inputTokenCount ?: 0),
-                    "output" to (asstMsg.tokenCount ?: 0)
-                )
-            ))
+            runCatching {
+                call.respond(ChatResponse(
+                    sessionId = id,
+                    userMessage = userMsg.toMessageResponse(),
+                    assistantMessage = asstMsg.toMessageResponse(),
+                    iterations = 1,
+                    tokenUsage = mapOf(
+                        "input" to (asstMsg.inputTokenCount ?: 0),
+                        "output" to (asstMsg.tokenCount ?: 0)
+                    )
+                ))
+            }
+            }
         } catch (e: Exception) {
             when {
+                // The browser navigated away (e.g. switched instance) while the turn
+                // was running.  The turn was already protected by NonCancellable; this
+                // cancellation is only the dead HTTP call finishing, not a failed turn.
+                e is kotlinx.coroutines.CancellationException -> {
+                    agentRouteLogger.info(
+                        "Chat request for session {} ended after the client disconnected", id)
+                }
                 // The user cancelled this turn via /cancel-chat.  That
                 // endpoint already parked the session in
                 // CLOSED/user_cancelled_chat and terminated the stream

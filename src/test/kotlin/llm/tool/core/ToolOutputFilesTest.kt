@@ -166,6 +166,50 @@ class ToolOutputFilesTest {
     }
 
     @Test
+    fun `a batched assistant reply keeps all of its tool results full`() {
+        val outputs = (1..5).map { i -> "R$i-".repeat(2250) }
+        val messages = listOf(
+            org.iotsplab.akiba.llm.memory.AgentChatMessage(role = "assistant", content = "calling tools"),
+        ) + outputs.mapIndexed { i, out ->
+            org.iotsplab.akiba.llm.memory.AgentChatMessage(
+                role = "tool", content = out, toolCallId = "c$i", toolName = "run_script",
+            )
+        }
+        val compacted = ToolResultContext.compactHistoricalToolMessages(messages)
+        for (i in outputs.indices) {
+            assertEquals(outputs[i], compacted[i + 1].content, "batch result $i must stay full")
+        }
+    }
+
+    @Test
+    fun `older batches are compacted when the next assistant reply starts`() {
+        val first = "A".repeat(9000)
+        val second = "B".repeat(9000)
+        val latest = "C".repeat(9000)
+        val messages = listOf(
+            org.iotsplab.akiba.llm.memory.AgentChatMessage(role = "assistant", content = "old batch"),
+            org.iotsplab.akiba.llm.memory.AgentChatMessage(
+                role = "tool", content = first, toolCallId = "c1", toolName = "run_script",
+            ),
+            org.iotsplab.akiba.llm.memory.AgentChatMessage(
+                role = "tool", content = second, toolCallId = "c2", toolName = "run_script",
+            ),
+            org.iotsplab.akiba.llm.memory.AgentChatMessage(role = "assistant", content = "new batch"),
+            org.iotsplab.akiba.llm.memory.AgentChatMessage(
+                role = "tool", content = latest, toolCallId = "c3", toolName = "run_script",
+            ),
+        )
+        val compacted = ToolResultContext.compactHistoricalToolMessages(messages)
+        assertTrue(compacted[1].content.length < first.length, "older batch result 1 is compacted")
+        assertTrue(compacted[2].content.length < second.length, "older batch result 2 is compacted")
+        assertEquals(latest, compacted[4].content, "the latest batch stays full")
+        // Rebuilding the context must leave the compacted older batch unchanged.
+        val again = ToolResultContext.compactHistoricalToolMessages(compacted)
+        assertEquals(compacted[1].content, again[1].content)
+        assertEquals(compacted[2].content, again[2].content)
+    }
+
+    @Test
     fun `background preview stops at 10 lines or 1024 bytes whichever is shorter`() {
         val twenty = (1..20).joinToString("\n") { "line $it" }
         val byLines = previewOutput(twenty)

@@ -523,17 +523,16 @@ class ReActStrategy : AgentStrategy {
         if (!stopsNormally(completion)) return null
 
         return when {
-            // Native protocol: no tool call + normal stop = finished.  A reply
-            // that carries an explicit tool_call block (e.g. naming an unknown
-            // tool) is not an answer — hand it back for a correction instead of
-            // showing the raw JSON as the final message.  Bounded like the text
-            // protocol so a model that keeps emitting an unknown call still
-            // ends the run instead of looping to max iterations.
-            // Native protocol: reaching here means the API field carried no tool
-            // call, so this text is the answer.  (An old guard looked for a call
-            // object in the prose and suppressed answers that merely quoted JSON,
-            // which then produced a "you did not call a tool" reminder.)
-            usesNativeToolProtocol(ctx) -> text
+            // Native protocol: reaching here means the API field carried no tool call.
+            // But a reply can still carry an explicit ```json tool_call block naming a tool
+            // the registry does not offer (e.g. a stale `run_shell` mention in the prompt).
+            // That is an attempted call, not a final answer: hand it back once for a correction
+            // instead of parking the session as closed with the raw JSON as the last message.
+            usesNativeToolProtocol(ctx) ->
+                if (ctx.stats.consecutiveNoActionTurns < MAX_NO_ACTION_TURNS &&
+                    ToolCallParser.hasExplicitTextCall(text)
+                ) null
+                else text
             // No tools registered at all: any normal stop is the answer.
             ctx.toolRegistry.isEmpty() -> text
             // Text protocol: give one reminder, but only when the reply looks like a
@@ -569,6 +568,9 @@ class ReActStrategy : AgentStrategy {
                     "name" to toolCall.name,
                     "args" to toolCall.argumentsJson.take(300),
                     "ms" to durationMs,
+                    // The start event carries the wall-clock start so joining a
+                    // turn mid-tool shows the real elapsed time rather than 0s.
+                    "at" to System.currentTimeMillis(),
                 )
             )
         }.getOrNull() ?: return

@@ -29,7 +29,10 @@ class TurnBroker(private val capacityPerSession: Int = 8) {
         val systemPrompt: String = "",
         val username: String = "",
         val programName: String? = null,
+        val binaryId: Long? = null,
         val llm: TurnLlm? = null,
+        /** Instance whose worker owns the project; empty for legacy single-instance tests. */
+        val instance: String = "",
     )
 
     /**
@@ -55,8 +58,10 @@ class TurnBroker(private val capacityPerSession: Int = 8) {
         val turns = ArrayDeque<Turn>()
     }
 
-    // project -> (session -> its queue); LinkedHashMap keeps a stable rotation order.
+    // (instance, project) -> (session -> its queue); LinkedHashMap keeps a stable rotation order.
     private val byProject = ConcurrentHashMap<String, LinkedHashMap<String, SessionSlot>>()
+
+    private fun projectKey(instance: String, project: String): String = "$instance\u0000$project"
     private val results = ConcurrentHashMap<String, CompletableFuture<Result>>()
     /** Turn a session is running right now: turnId -> sessionId. */
     private val running = ConcurrentHashMap<String, String>()
@@ -67,7 +72,7 @@ class TurnBroker(private val capacityPerSession: Int = 8) {
     /** Queues [turn]; false when that session already has [capacityPerSession] waiting. */
     @Synchronized
     fun submit(turn: Turn): Boolean {
-        val slots = byProject.computeIfAbsent(turn.project) { LinkedHashMap() }
+        val slots = byProject.computeIfAbsent(projectKey(turn.instance, turn.project)) { LinkedHashMap() }
         val slot = slots.getOrPut(turn.sessionId) { SessionSlot() }
         if (slot.turns.size >= capacityPerSession) return false
         slot.turns.addLast(turn)
@@ -83,11 +88,19 @@ class TurnBroker(private val capacityPerSession: Int = 8) {
      * Next turn for [project], rotating between sessions. Returns null if nothing arrives
      * within [timeoutMs]; the worker uses that as its chance to check for shutdown.
      */
+    fun next(project: String, timeoutMs: Long): Turn? = next("", project, timeoutMs)
+
+    /**
+     * Next turn for [project] of [instance], rotating between sessions.
+     *
+     * The instance is part of the key: two instances may both have a project called
+     * `firmware`, and a worker from one must never receive the other's turn.
+     */
     @Synchronized
-    fun next(project: String, timeoutMs: Long): Turn? {
+    fun next(instance: String, project: String, timeoutMs: Long): Turn? {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (true) {
-            val slots = byProject[project]?.values?.toList().orEmpty()
+            val slots = byProject[projectKey(instance, project)]?.values?.toList().orEmpty()
             if (slots.isNotEmpty()) {
                 for (i in slots.indices) {
                     val index = (cursor + i) % slots.size
@@ -143,9 +156,12 @@ class TurnBroker(private val capacityPerSession: Int = 8) {
     fun isCancelled(turnId: String): Boolean = cancelRequests.contains(turnId)
 
     /** Drops a session's backlog and fails anyone still waiting on those turns. */
+    fun cancelSession(sessionId: String, project: String): Int = cancelSession("", sessionId, project)
+
+    /** Drops a session's backlog for one instance's project and fails its waiters. */
     @Synchronized
-    fun cancelSession(sessionId: String, project: String): Int {
-        val slot = byProject[project]?.remove(sessionId) ?: return 0
+    fun cancelSession(instance: String, sessionId: String, project: String): Int {
+        val slot = byProject[projectKey(instance, project)]?.remove(sessionId) ?: return 0
         val dropped = slot.turns.size
         slot.turns.forEach { results.remove(it.id)?.complete(Result("failed", "Session was stopped.")) }
         slot.turns.clear()
@@ -166,5 +182,10 @@ class TurnBroker(private val capacityPerSession: Int = 8) {
 
     /** Turns queued for [project] across all its sessions. */
     @Synchronized
-    fun pending(project: String): Int = byProject[project]?.values?.sumOf { it.turns.size } ?: 0
+    fun pending(project: String): Int = pending("", project)
+
+    /** Turns queued for one instance's [project] across all its sessions. */
+    @Synchronized
+    fun pending(instance: String, project: String): Int =
+        byProject[projectKey(instance, project)]?.values?.sumOf { it.turns.size } ?: 0
 }

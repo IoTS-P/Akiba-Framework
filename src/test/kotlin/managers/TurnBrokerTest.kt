@@ -62,6 +62,17 @@ class TurnBrokerTest {
     }
 
     @Test
+    fun `the same project name in another instance is another queue`() {
+        val broker = TurnBroker()
+        broker.submit(TurnBroker.Turn("t-1", "firmware", "session-a", "p1", "from-a", instance = "a"))
+        broker.submit(TurnBroker.Turn("t-2", "firmware", "session-b", "p1", "from-b", instance = "b"))
+
+        assertEquals("from-a", broker.next("a", "firmware", 100)!!.prompt)
+        assertEquals("from-b", broker.next("b", "firmware", 100)!!.prompt)
+        assertNull(broker.next("c", "firmware", 50))
+    }
+
+    @Test
     fun `the waiting session learns when its turn is done`() {
         val broker = TurnBroker()
         val submitted = turn("session-a")

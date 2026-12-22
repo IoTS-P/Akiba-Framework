@@ -272,13 +272,15 @@ object ToolCallParser {
         val argKeys = listOf("arguments", "args", "parameters", "input", "params")
         val name = firstString(candidate, listOf("name", "tool", "tool_name", "toolName")) ?: return null
         val rawArgs = firstPresent(candidate, argKeys)
-        val args = if (rawArgs == null) {
-            // Some models put expanded arguments next to the name instead of
-            // under an `arguments` object: {"name":"tool", "foo":"bar"}.
-            candidate.filterKeys { it !in nameKeys && it !in argKeys }
-        } else {
-            parseArguments(rawArgs) ?: emptyMap()
-        }
+        val args = unwrapWrappedArguments(
+            if (rawArgs == null) {
+                // Some models put expanded arguments next to the name instead of
+                // under an `arguments` object: {"name":"tool", "foo":"bar"}.
+                candidate.filterKeys { it !in nameKeys && it !in argKeys }
+            } else {
+                parseArguments(rawArgs) ?: emptyMap()
+            }
+        )
         return ParsedToolCall(
             callId = "tc_${System.nanoTime()}",
             name = name,
@@ -324,16 +326,43 @@ object ToolCallParser {
     private fun parseArguments(raw: Any?): Map<String, Any?>? = when (raw) {
         null -> emptyMap()
         is Map<*, *> -> toStringKeyMap(raw)
-        is String -> {
-            val trimmed = raw.trim()
-            if (trimmed.isEmpty()) emptyMap()
-            else try { mapper.readValue(trimmed, Map::class.java) as Map<String, Any?> }
-catch (e: Exception) {
-                swallowedLog.debug("parseArguments: {}", e.message)
-                mapOf("_raw" to raw)
-            }
-        }
+        is String -> parseArgumentsObject(raw) ?: mapOf("_raw" to raw)
         else -> mapOf("_raw" to raw)
+    }
+
+    private val WRAPPER_ARG_KEYS = setOf("arguments", "args", "parameters", "input", "params")
+
+    /** Parse a JSON object string, tolerating a trailing token or an autoclosed brace. */
+    private fun parseArgumentsObject(raw: String): Map<String, Any?>? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return emptyMap()
+        return try {
+            val json = if (trimmed.startsWith("{")) extractBalancedJson(trimmed, 0) ?: trimmed else trimmed
+            mapper.readValue(json, Map::class.java) as Map<String, Any?>
+        } catch (e: Exception) {
+            swallowedLog.debug("parseArgumentsObject: {}", e.message)
+            null
+        }
+    }
+
+    /**
+     * Some models wrap the whole parameter object inside a single `arguments` / `args` /
+     * `parameters` key even when they use native tool calls. run_plan/run_script hit this
+     * most (their arguments are large code strings): the tool then receives only that key
+     * and reports its top-level parameters missing. If the map is exactly one wrapper key,
+     * unwrap it; recursive so a double wrapper does not need another parser change.
+     */
+    private fun unwrapWrappedArguments(args: Map<String, Any?>): Map<String, Any?> {
+        if (args.size != 1) return args
+        val key = args.keys.first()
+        if (key !in WRAPPER_ARG_KEYS) return args
+        val nested = when (val value = args[key]) {
+            is Map<*, *> -> toStringKeyMap(value)
+            is String -> parseArgumentsObject(value)
+            else -> null
+        } ?: return args
+        if (nested.isEmpty() || nested.containsKey("_raw")) return args
+        return unwrapWrappedArguments(nested)
     }
 
     /** Parse common text-only ReAct fallback: Action: <tool> + Action Input: {...}. */
@@ -471,17 +500,18 @@ catch (e: Exception) {
         // 1. Native provider tool calls
         if (completion.toolCalls.isNotEmpty()) {
             return completion.toolCalls.map { tc ->
-                val args: Map<String, Any?> = try {
-                    mapper.readValue(tc.argumentsJson)
-                } catch (e: Exception) {
-                    swallowedLog.debug("parseAllFromCompletion: {}", e.message)
-                    emptyMap()
+                val parsed = parseArgumentsObject(tc.argumentsJson)
+                val args: Map<String, Any?> = unwrapWrappedArguments(parsed ?: emptyMap())
+                val normalized = if (parsed != null && args != parsed) {
+                    mapper.writeValueAsString(args)
+                } else {
+                    tc.argumentsJson
                 }
                 ParsedToolCall(
                     callId = tc.id,
                     name = tc.name,
                     arguments = args,
-                    argumentsJson = tc.argumentsJson
+                    argumentsJson = normalized
                 )
             }
         }

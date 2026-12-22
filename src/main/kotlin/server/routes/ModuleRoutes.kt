@@ -5,7 +5,7 @@ import io.ktor.http.content.PartData
 import io.ktor.http.content.forEachPart
 import io.ktor.http.content.streamProvider
 import io.ktor.server.application.call
-import io.ktor.server.request.receiveMultipart
+import io.ktor.server.request.*
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.delete
@@ -60,7 +60,24 @@ fun Route.moduleRoutes() {
                 call.respond(HttpStatusCode.BadRequest, mapOf("error" to "No jar file uploaded"))
                 return@post
             }
-            val entry = ModuleJarManager.installModuleJar(username, tmp, uploadFileName)
+            val overwrite = call.request.queryParameters["overwrite"]
+                ?.equals("true", ignoreCase = true) == true
+            if (!overwrite) {
+                val existing = ModuleJarManager.findConflict(username, tmp, uploadFileName)
+                if (existing != null) {
+                    call.respond(
+                        HttpStatusCode.Conflict,
+                        mapOf(
+                            "error" to "Module '${existing.mainClassName}' already exists",
+                            "existing" to existing,
+                        ),
+                    )
+                    return@post
+                }
+            }
+            val entry = ModuleJarManager.installModuleJar(
+                username, tmp, uploadFileName, overwrite
+            )
             call.respond(mapOf("message" to "Module installed", "module" to entry))
         } catch (e: IllegalArgumentException) {
             call.respond(HttpStatusCode.BadRequest, mapOf("error" to (e.message ?: e.javaClass.simpleName)))

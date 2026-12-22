@@ -33,8 +33,10 @@ import kotlin.system.exitProcess
 import kotlin.system.measureTimeMillis
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.apache.logging.log4j.Level
 import org.apache.logging.log4j.LogManager
 import org.apache.logging.log4j.Logger
@@ -108,6 +110,14 @@ abstract class AkibaModule (
     private var loggerConfig: LoggerConfig? = null
     // failureSign is used to skip all latter tasks. If it is true, then all latter tasks will be skipped.
     var failureSign: Int = SUCCESS
+
+    /**
+     * Binary id a nested module should use when none is passed explicitly.
+     * Conversation modules know their opened program's id from the session even while
+     * this module itself was constructed with the default `-1`.
+     */
+    open val resolvedBinaryId: Int
+        get() = id
 
     /** What [result] answered just before the module closed, if it got that far. */
     private var sealedResult: Map<String, Any?>? = null
@@ -248,6 +258,13 @@ abstract class AkibaModule (
 
     /** Copy the binary once per program and expose it inside [dir] as `binary`. */
     private fun provisionBinaryLink(dir: Path) {
+        // A conversation runs in its own session workspace; expose the current program's
+        // shared workspace beside the binary so modules can hand package outputs back to it.
+        if (program != null && workspaceScopeRoot.normalize() != programWorkspaceRoot.normalize()) {
+            if (!WorkspacePaths.ensureProgramWorkspaceLink(workspaceScopeRoot, programWorkspaceRoot)) {
+                logger.warn("workspace: could not link the program workspace into ${workspaceScopeRoot.fileName}")
+            }
+        }
         if (id <= 0) return
         try {
             val binaryCopy = programWorkspaceRoot.resolve("binary")
@@ -367,6 +384,33 @@ abstract class AkibaModule (
         } ?: return null
         return try {
             project.openProgram("/", programName, false)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Opens another program of the current project by its project-relative path.
+     *
+     * Tools such as `script_library` and `run_script` normally see the conversation's
+     * current program. A firmware analysis often has the outer image as that program
+     * while the interesting components are imported siblings (`2-httpd`, `11-dns_ping`,
+     * ...); this lets existing scripts target one of those siblings without switching the
+     * conversation's program or compiling a one-off module.
+     */
+    fun getProgramByPath(programPath: String): Program? {
+        val normalized = programPath.trim().trim('/')
+        if (normalized.isEmpty()) return null
+        val folder = normalized.substringBeforeLast('/', "")
+        // GhidraProject.openProgram expects a folder pathname rooted at "/", e.g.
+        // "/" for the project root and "/asus-rt-ax57go" for a subfolder. Passing
+        // the bare folder name (no leading slash) made every nested program look
+        // missing even though manage_program list/status resolved its path.
+        val folderPath = if (folder.isEmpty()) "/" else "/$folder"
+        val name = normalized.substringAfterLast('/')
+        if (name.isEmpty()) return null
+        return try {
+            WorkspaceManager.project.openProgram(folderPath, name, false)
         } catch (_: Exception) {
             null
         }
@@ -534,7 +578,7 @@ abstract class AkibaModule (
         config: Any? = null,
         configJson: String? = null,
         configKey: String? = null,
-        targetId: Int = this.id,
+        targetId: Int = this.resolvedBinaryId,
         timeout: Int = DEFAULT_TIMEOUT,
         consoleLogLevel: Level = Level.INFO,
         fileLogLevel: Level = Level.INFO,
@@ -812,9 +856,35 @@ abstract class AkibaModule (
     open suspend fun startProcess(timeout: Int = 0) {
         val lock = ModuleRunLock.acquire(workspaceDir, runOwner)
         try {
-            startProcessLocked(timeout)
+            requireSupportedLanguage()
+            // Standalone runs (interactive run_module, Plan, a called child with no outer
+            // transaction) still get a program transaction so Ghidra edits are legal and
+            // roll back on failure. ProgramManager and scripts already opened one.
+            val standaloneTx = beginStandaloneTransaction()
+            try {
+                startProcessLocked(timeout)
+                if (standaloneTx >= 0) {
+                    program?.endTransaction(standaloneTx, failureSign == SUCCESS)
+                }
+            } catch (e: Throwable) {
+                if (standaloneTx >= 0) {
+                    runCatching { program?.endTransaction(standaloneTx, false) }
+                }
+                throw e
+            }
         } finally {
             lock.release()
+        }
+    }
+
+    private fun beginStandaloneTransaction(): Int {
+        val current = program ?: return -1
+        if (current.currentTransactionInfo != null) return -1
+        return try {
+            current.startTransaction("module:${javaClass.simpleName}")
+        } catch (e: Exception) {
+            logger.debug("Running {} without a framework transaction: {}", javaClass.simpleName, e.message)
+            -1
         }
     }
 
@@ -832,12 +902,13 @@ abstract class AkibaModule (
         }
 
         // TimeoutTaskMonitor will start the timer on constructing
-        taskGlobalMonitor =
+        val timeoutMonitor =
             if (this.javaClass.annotations.none { it is IgnoreRuntimeTimeout } && timeout > 0)
                 TimeoutTaskMonitor.timeoutIn(timeout.toLong(), TimeUnit.SECONDS)
-                    .asCoroutineAware(coroutineContext.job)
-            else
-                TaskMonitorAdapter(true).asCoroutineAware(job)
+            else null
+        taskGlobalMonitor = (timeoutMonitor ?: TaskMonitorAdapter(true)).asCoroutineAware(
+            if (timeoutMonitor != null) coroutineContext.job else job
+        )
 
         val monitorId = ActiveTaskMonitors.register(taskGlobalMonitor)
 
@@ -894,13 +965,27 @@ abstract class AkibaModule (
         logger.debug("execution time: $executionTime ms")
         runtimeReport?.recordExecutionTime(executionTime)
 
-        if (taskGlobalMonitor.isCancelled) {        // Timeout occurred
+        val timedOut = timeout > 0 && timeoutMonitor?.isCancelled == true
+        if (timedOut) {
             // A run that ran out of time did not finish. Saying so is more useful than the
             // bare FAILED the old rule produced, and it is still a framework code, so a
             // task chain still stops here.
-            if (timeout > 0) failureSign = ExitCode.TIMEOUT
-            else if (this.javaClass.annotations.any { it is FailOnCancelled }) failureSign = FAILED
+            failureSign = ExitCode.TIMEOUT
             runtimeReport?.recordErr("Timed out after ${timeout}s")
+            try {
+                // The module coroutine is already cancelled; the fallback still needs a live
+                // context so it can record whatever the module can salvage from partial work.
+                withContext(NonCancellable) { timeoutHandler() }
+            } catch (e: Throwable) {
+                val detail = describeModuleThrowable(e)
+                logger.warn("timeoutHandler failed: $detail")
+                runtimeReport?.recordTraceback(moduleTracebackOf(e))
+            }
+        } else if (taskGlobalMonitor.isCancelled) {
+            // A failed or externally cancelled job also leaves the monitor cancelled, but
+            // it is not a timeout: keep the failure the module already recorded.
+            if (failureSign == SUCCESS && this.javaClass.annotations.any { it is FailOnCancelled })
+                failureSign = FAILED
         } else {
             try {
                 if (job.isActive)
@@ -923,6 +1008,23 @@ abstract class AkibaModule (
         sealedResult = runCatching { result() }.getOrNull()
         resultSealed = true
         close()
+    }
+
+    /**
+     * Refuse to run a module on a program whose language does not match [RequiresLanguage].
+     * The opened program is the source of truth, so every run path gets the same guard.
+     */
+    private fun requireSupportedLanguage() {
+        val requirements = javaClass.annotations.filterIsInstance<RequiresLanguage>()
+        if (requirements.isEmpty()) return
+        val current = program ?: return
+        val language = current.languageID?.toString().orEmpty()
+        if (requirements.any { Regex(it.pattern).matches(language) }) return
+        val expected = requirements.joinToString(" or ") { "'${it.pattern}'" }
+        throw IllegalArgumentException(
+            "${javaClass.simpleName} requires a program language matching $expected, " +
+                "but '${current.name}' uses '${language.ifEmpty { "<unknown>" }}'"
+        )
     }
 
     /**

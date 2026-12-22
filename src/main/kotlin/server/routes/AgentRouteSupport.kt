@@ -523,7 +523,7 @@ internal fun createManualAgentConfig(
             "autoAnalysisTimeout" to ConfigManager.mainConf.autoAnalysisTimeout,
             "threads" to 1,
             "logsRoot" to ConfigManager.mainConf.logsRoot,
-            "workspaceRoot" to ConfigManager.mainConf.workspaceRoot
+            "workspaceRoot" to workspaceRootFor(instanceName).toString()
         ),
         "withGhidraProject" to linkedMapOf(
             "projectRoot" to projectRoot.toString(),
@@ -580,6 +580,8 @@ internal object ResidentWorkers {
 
     internal val running = java.util.concurrent.ConcurrentHashMap<String, Process>()
 
+    private fun workerKey(instance: String, project: String): String = "$instance\u0000$project"
+
     fun ensure(
         project: String,
         workerConfig: ManualAgentWorkerConfig,
@@ -587,7 +589,8 @@ internal object ResidentWorkers {
         instance: String,
     ) {
         synchronized(this) {
-            running[project]?.takeIf { it.isAlive }?.let { return }
+            val key = workerKey(instance, project)
+            running[key]?.takeIf { it.isAlive }?.let { return }
 
             val scriptPath = findAkibaScriptForAgent()
             val pb = ProcessBuilder(scriptPath, "-c", "${workerConfig.file}@/main")
@@ -602,16 +605,16 @@ internal object ResidentWorkers {
             env["AKIBA_MANUAL_AGENT_INSTANCE"] = instance
             env["AKIBA_MANUAL_AGENT_PROJECT_NAME"] = project
             pb.redirectErrorStream(true)
-            val logFile = File(System.getProperty("user.home", "."), ".akiba/logs/worker-$project.log")
+            val logFile = File(System.getProperty("user.home", "."), ".akiba/logs/worker-$instance-$project.log")
             logFile.parentFile?.mkdirs()
             pb.redirectOutput(ProcessBuilder.Redirect.appendTo(logFile))
-            agentRouteLogger.info("Starting the resident worker for project {} (log {})", project, logFile)
-            running[project] = pb.start()
+            agentRouteLogger.info("Starting the resident worker for instance {} project {} (log {})", instance, project, logFile)
+            running[key] = pb.start()
         }
     }
 
-    fun forget(project: String) {
-        synchronized(this) { running.remove(project) }
+    fun forget(project: String, instance: String) {
+        synchronized(this) { running.remove(workerKey(instance, project)) }
     }
 }
 
@@ -622,6 +625,7 @@ internal object ResidentWorkers {
  * waiting on one worker at the same time without any of them owning the process.
  */
 internal fun runPooledTurn(
+    instance: String,
     project: String,
     sessionId: String,
     programId: String?,
@@ -629,6 +633,7 @@ internal fun runPooledTurn(
     systemPrompt: String,
     username: String,
     programName: String?,
+    binaryId: Long? = null,
     llm: org.iotsplab.akiba.managers.TurnBroker.TurnLlm?,
 ) {
     val turn = org.iotsplab.akiba.managers.TurnBroker.Turn(
@@ -640,7 +645,9 @@ internal fun runPooledTurn(
         systemPrompt = systemPrompt,
         username = username,
         programName = programName,
+        binaryId = binaryId,
         llm = llm,
+        instance = instance,
     )
     if (!ProjectWorkers.broker.submit(turn)) {
         throw ManualAgentWorkerException(
@@ -652,7 +659,7 @@ internal fun runPooledTurn(
     val result = try {
         future.get(MANUAL_AGENT_TIMEOUT_MINUTES, TimeUnit.MINUTES)
     } catch (e: Exception) {
-        ResidentWorkers.forget(project)
+        ResidentWorkers.forget(project, instance)
         throw ManualAgentWorkerException(
             "The agent worker stopped before this turn finished. It will be restarted on the next message.")
     }

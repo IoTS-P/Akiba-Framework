@@ -1,5 +1,7 @@
 package org.iotsplab.akiba.managers
 
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 
 /**
@@ -21,6 +23,9 @@ object WorkspacePaths {
 
     /** Workspace-root symlink created by `link_framework_sources`. */
     const val FRAMEWORK_SOURCES_LINK = "framework-src"
+
+    /** Session-workspace link to the current program's shared workspace. */
+    const val PROGRAM_WORKSPACE_LINK = "program-workspace"
 
     /**
      * Directory holding the framework Kotlin sources inside the runtime.
@@ -52,13 +57,61 @@ object WorkspacePaths {
     }
 
     /**
+     * True when [path] is the session workspace's `program-workspace` link or a path
+     * below it whose real target lives inside [programRoot].
+     */
+    fun isProgramWorkspacePath(root: Path, path: Path, programRoot: Path?): Boolean {
+        if (programRoot == null) return false
+        val base = root.normalize()
+        val link = base.resolve(PROGRAM_WORKSPACE_LINK).normalize()
+        val candidate = path.normalize()
+        if (!candidate.startsWith(link)) return false
+        val realProgram = runCatching { programRoot.toRealPath() }.getOrNull() ?: return false
+        var probe: Path? = candidate
+        while (probe != null && !Files.exists(probe)) probe = probe.parent
+        val existing = probe ?: return false
+        val real = runCatching { existing.toRealPath() }.getOrNull() ?: return false
+        return real.startsWith(realProgram)
+    }
+
+    /**
+     * Make sure the session workspace exposes the current program workspace as
+     * `program-workspace`, retargeting it when the conversation switches programs.
+     *
+     * @return true when the link points at [programRoot]; false when a non-link entry
+     *         has taken the reserved name or the filesystem refused symlinks.
+     */
+    fun ensureProgramWorkspaceLink(workspaceRoot: Path, programRoot: Path): Boolean {
+        val scope = workspaceRoot.normalize()
+        val target = programRoot.normalize()
+        if (scope == target) return true
+        val link = scope.resolve(PROGRAM_WORKSPACE_LINK).normalize()
+        return try {
+            Files.createDirectories(scope)
+            Files.createDirectories(target)
+            if (Files.isSymbolicLink(link)) {
+                val raw = Files.readSymbolicLink(link)
+                val current = (if (raw.isAbsolute) raw else link.parent.resolve(raw)).normalize()
+                if (current == target) return true
+                Files.deleteIfExists(link)
+            } else if (Files.exists(link, LinkOption.NOFOLLOW_LINKS)) {
+                return false
+            }
+            Files.createSymbolicLink(link, target)
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /**
      * Names a workspace user may not create.
      *
-     * `binary` is provisioned by Akiba at the root of every workspace: it is the read-only copy
-     * of the program being analysed. Letting someone replace it, or create a folder with that
-     * name, would hand the agent a different file than the one it was told to analyse.
+     * `binary` and `program-workspace` are provisioned by Akiba at the root of a session
+     * workspace. Letting someone replace them would hand the agent a different file or
+     * directory than the program it is analysing.
      */
-    private val RESERVED_ROOT_NAMES = setOf("binary")
+    private val RESERVED_ROOT_NAMES = setOf("binary", PROGRAM_WORKSPACE_LINK)
 
     /** True when [name] is reserved and must not appear in, or be created in, a workspace root. */
     fun isReservedName(name: String): Boolean = name.lowercase() in RESERVED_ROOT_NAMES
@@ -138,6 +191,7 @@ object WorkspacePaths {
         root: Path,
         requested: String,
         allowFrameworkSources: Boolean = false,
+        programWorkspaceRoot: Path? = null,
     ): Path? {
         val clean = requested.trim().removePrefix("/")
         if (clean.contains('\u0000')) return null
@@ -159,6 +213,9 @@ object WorkspacePaths {
 
         // Read-only framework sources are exposed through a workspace symlink.
         if (allowFrameworkSources && isFrameworkSourcesPath(base, candidate)) return candidate
+
+        // The current program's shared workspace is exposed through a managed link.
+        if (isProgramWorkspacePath(base, candidate, programWorkspaceRoot)) return candidate
 
         // The one permitted exception: the link to the program's binary, asked for by name.
         val allowed = existing == candidate && candidate.fileName?.toString() == "binary"

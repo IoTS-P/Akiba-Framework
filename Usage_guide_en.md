@@ -355,7 +355,8 @@ overrides `agentStrategy()`.
 The model works in plain prose: it says what it is about to inspect, then emits a
 ```json tool_call block when it needs a tool. Tool results come back as observations and
 the loop continues. **A reply that contains no tool call ends the turn** — that text is
-the answer. There is no required marker, prefix, or template.
+the answer. Never send only an announcement of a planned tool call: include the call in the
+same reply, or the turn ends before anything runs. There is no required marker, prefix, or template.
 
 ```
 model: "The entry point is likely `main`. Checking the function list."

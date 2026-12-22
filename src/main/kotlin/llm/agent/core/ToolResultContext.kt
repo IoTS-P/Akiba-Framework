@@ -25,7 +25,6 @@ object ToolResultContext {
     const val HISTORICAL_CONTEXT_MAX_BYTES = 2_000
     const val HISTORICAL_HEAD_BYTES = 1_600
     const val HISTORICAL_TAIL_BYTES = 400
-    const val RECENT_FULL_TOOL_RESULTS = 5
 
     /**
      * What the output file holds. The database keeps only the file path plus these numbers
@@ -124,9 +123,23 @@ object ToolResultContext {
      */
     private val REFERENCE_TOOLS = setOf("read_skill", "read_workspace_file", "read_history_tool_call")
 
-    fun compactHistoricalToolMessages(messages: List<AgentChatMessage>, keepRecentToolResults: Int = RECENT_FULL_TOOL_RESULTS): List<AgentChatMessage> {
-        val toolIndexes = messages.indices.filter { messages[it].role == "tool" }
-        val keep = toolIndexes.takeLast(keepRecentToolResults).toSet()
+    /**
+     * Keep the complete tool batch of the latest assistant reply (up to
+     * [MAX_BATCH_TOOL_CALLS] results), and compact only older batches.
+     *
+     * A fixed result count would split a batched reply: with one result kept, the first
+     * four of a five-call batch would arrive already squeezed to 2 KB. Grouping by the
+     * last assistant message keeps the whole current batch visible while every older
+     * batch is compacted, and the rewrite never slides deeper than one assistant step.
+     */
+    fun compactHistoricalToolMessages(messages: List<AgentChatMessage>): List<AgentChatMessage> {
+        val lastAssistant = messages.indexOfLast { it.role == "assistant" }
+        val lastToolIndex = messages.indexOfLast { it.role == "tool" }
+        val keep: Set<Int> = when {
+            lastToolIndex < 0 -> emptySet()
+            lastAssistant < 0 -> setOf(lastToolIndex)
+            else -> messages.indices.filter { it > lastAssistant && messages[it].role == "tool" }.toSet()
+        }
         return messages.mapIndexed { index, message ->
             if (message.role != "tool" || index in keep ||
                 message.toolName in REFERENCE_TOOLS ||

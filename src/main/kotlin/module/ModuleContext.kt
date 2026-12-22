@@ -28,7 +28,12 @@ class ModuleContext(val metadata: BinaryMetadata)
     fun call(function: KFunction<*>, vararg args: Any?): Any? {
         globalLateinitInterfaces[function] ?. let {
             return function.call(it, *args)
-        } ?: require(false) { "Function ${function.name} not found" }
+        } ?: require(false) {
+            "Function ${function.name} not found: @TaskInterface providers are registered only " +
+                "when their module ran earlier in the same task chain (or through callModule). " +
+                "Standalone run_module/Plan runs do not execute ProgramServer or other providers; " +
+                "use the provider's API directly instead."
+        }
         return null
     }
 

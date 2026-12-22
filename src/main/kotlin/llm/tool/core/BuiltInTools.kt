@@ -28,6 +28,7 @@ import org.iotsplab.akiba.llm.tool.history.QuerySessionHistoryTool
 import org.iotsplab.akiba.llm.tool.history.ReadHistoryToolCallTool
 import org.iotsplab.akiba.llm.tool.history.SearchHistoryToolCallsTool
 import org.iotsplab.akiba.llm.tool.ui.AskUserChoiceTool
+import org.iotsplab.akiba.llm.tool.web.WebSearchTool
 import org.iotsplab.akiba.llm.tool.workspace.RunShellTool
 import org.iotsplab.akiba.llm.tool.workspace.WorkspaceFileTools
 import org.iotsplab.akiba.module.AkibaModule
@@ -79,6 +80,7 @@ object BuiltInTools {
         RegisterSkillTool(username, parent),
         RegisterScriptTool(parent, agentDbClient),
         QueryGhidraAPITool(),
+        WebSearchTool(),
         RunShellTool(parent),
         AskUserChoiceTool(parent),
         ManageProgramTool(parent)

@@ -116,13 +116,28 @@ fun ApplicationCall.currentUsernameOrDefault(): String =
 fun ApplicationCall.currentSafeUsername(): String = safePathSegment(currentUsernameOrDefault())
 
 /**
- * `ghidra_projects/` — the Ghidra project root.
+ * `ghidra_projects/` — the base Ghidra project root.
  *
- * Akiba serves one operator, so the tree has no per-user level: a project name
- * is unique on its own.
+ * Each instance owns a subdirectory below it, see [ghidraProjectsRootFor].
  */
 fun ApplicationCall.currentUserGhidraProjectsRoot(): Path =
     Path.of("ghidra_projects").toAbsolutePath().normalize()
+
+/**
+ * The Ghidra project root of [instance].
+ *
+ * Projects are instance-scoped on disk: two instances may own projects with the
+ * same name without sharing a program tree or its binary links. The database
+ * index is keyed by the absolute project directory, so this path is also what
+ * separates their `project_entries` rows.
+ */
+fun ghidraProjectsRootFor(instance: String): Path =
+    Path.of("ghidra_projects").toAbsolutePath().normalize().resolve(safePathSegment(instance))
+
+/** The workspace root of [instance]; program and session workspaces live below it. */
+fun workspaceRootFor(instance: String): Path =
+    Path.of(System.getProperty("user.home"), ".akiba", "workspace")
+        .toAbsolutePath().normalize().resolve(safePathSegment(instance))
 
 /** `~/.akiba/logs/` — where task logs live. */
 fun ApplicationCall.currentUserLogsRoot(): Path =
@@ -278,6 +293,7 @@ private val INTERNAL_WORKER_PATHS = setOf(
     "/api/agent/internal/turn/finished",
     "/api/agent/internal/project/index",
     "/api/agent/internal/background-tool",
+    "/api/agent/internal/background-tools/cancel",
     "/api/agent/internal/session/wake",
 )
 

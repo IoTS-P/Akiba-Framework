@@ -40,6 +40,7 @@ class BtwAssistant(
         private val ALLOWED_TOOL_NAMES = setOf(
             "query_module_data",
             "query_ghidra_api",
+            "web_search",
             "read_workspace_file",
             "list_workspace_dir",
             "grep_workspace",

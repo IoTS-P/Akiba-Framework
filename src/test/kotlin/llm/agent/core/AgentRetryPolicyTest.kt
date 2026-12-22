@@ -69,7 +69,6 @@ class AgentRetryPolicyTest {
             sessionId = null,
             systemPrompt = "system",
             maxIterations = 1,
-            enrichSystemPromptWithMemory = false,
             auditToolCalls = false,
         )
         return ctx to client
@@ -101,5 +100,61 @@ class AgentRetryPolicyTest {
         assertEquals(1, client.attempts)
         assertTrue(elapsed < 1_000, "no backoff should be waited, took ${elapsed}ms")
         assertTrue(ctx.stats.lastError.orEmpty().contains("after 0 retries"))
+    }
+
+    /** Client whose stream is cancelled (user stop), like a cancelled worker coroutine. */
+    private class CancelledClient(override val config: LLMConfig) : AkibaLLMClient {
+        var attempts = 0
+
+        override fun chat(
+            systemPrompt: String?,
+            messages: List<AgentChatMessage>,
+            tools: List<ToolSpecification>?
+        ): ChatCompletion = throw kotlinx.coroutines.CancellationException("DeferredCoroutine was cancelled")
+
+        override fun chatStream(
+            systemPrompt: String?,
+            messages: List<AgentChatMessage>,
+            tools: List<ToolSpecification>?
+        ): Flow<ChatChunk> = flow {
+            attempts++
+            throw kotlinx.coroutines.CancellationException("DeferredCoroutine was cancelled")
+        }
+
+        override fun close() {}
+    }
+
+    @Test
+    fun `cancellation propagates without retry or recovery hook`() = runBlocking {
+        val client = CancelledClient(
+            LLMConfig(
+                provider = LLMProvider.DEEP_SEEK,
+                modelName = "test-model",
+                apiKey = "test-key",
+                maxRetries = 3,
+            )
+        )
+        var hookCalls = 0
+        val ctx = StrategyContext(
+            client = client,
+            memory = InMemoryChatMemory(),
+            memoryManager = null,
+            toolRegistry = ToolRegistry(),
+            sessionId = null,
+            systemPrompt = "system",
+            maxIterations = 1,
+            auditToolCalls = false,
+            onLLMErrorHook = { hookCalls++; true },
+        )
+
+        val thrown = try {
+            ctx.callLLM("system")
+            null
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            e
+        }
+        assertTrue(thrown != null, "expected cancellation to propagate")
+        assertEquals(1, client.attempts, "cancellation must not spend retry attempts")
+        assertEquals(0, hookCalls, "cancellation must not trigger the compaction recovery hook")
     }
 }

@@ -1,9 +1,11 @@
 package org.iotsplab.akiba.plan
 
 import ghidra.program.model.listing.Program
-import kotlin.reflect.KClass
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlin.reflect.KClass
+import kotlin.reflect.full.primaryConstructor
+import kotlin.reflect.jvm.isAccessible
 import org.apache.logging.log4j.Level
 import io.ktor.http.HttpStatusCode
 import org.iotsplab.akiba.data.database.DatabaseClient
@@ -164,13 +166,15 @@ class CliPlanRuntime(
             "the project index is not available; start the plan with a database connection"
         }
         val where = if (filter.isBlank()) "" else " AND ($filter)"
+        val prefix = projectsRoot.toAbsolutePath().normalize().toString().trimEnd('/') + "/"
         val sql = """
             SELECT project_dir, path, name, program_id, size, binary_id
             FROM project_entries
-            WHERE NOT folder$where
+            WHERE NOT folder AND starts_with(project_dir, ?)$where
         """.trimIndent()
         return ServerDatabase.newConnection().use { conn ->
             conn.prepareStatement(sql).use { stmt ->
+                stmt.setString(1, prefix)
                 stmt.executeQuery().use { rs ->
                     buildList {
                         while (rs.next()) {
@@ -337,7 +341,7 @@ class CliPlanRuntime(
         } ?: return failedRun(handle, System.currentTimeMillis() - started,
             PlanException("Program '${handle.name}' could not be opened in '${handle.project}'"))
         try {
-            val module = instantiate(spec, program)
+            val module = instantiate(spec, program, handle.binaryId)
             val started = System.currentTimeMillis()
             // Modules read their target's facts from this context. A program the index
             // knows a binary for gets that row; one that was never imported is described
@@ -412,11 +416,35 @@ class CliPlanRuntime(
      * Builds a module the way its jar declares it. The five-argument shape is what every
      * module in this repository uses; the two-argument one is the minimal form.
      */
-    private fun instantiate(spec: ModuleSpec, program: Program): AkibaModule {
+    private fun instantiate(spec: ModuleSpec, program: Program, binaryId: Long?): AkibaModule {
+        val targetId = binaryId?.takeIf { it in 1..Int.MAX_VALUE }?.toInt() ?: -1
         val clazz = if (!spec.jarPath.isNullOrBlank()) {
             ProcedureArgumentsDeserializer.ensureModuleLoadedFromJar(resolvePlanJar(spec.jarPath), spec.className)
         } else {
             ProcedureArgumentsDeserializer.ensureModuleLoaded(spec.className)
+        }
+        // Match constructor parameters by name, like callModule does: official modules put
+        // configPath before id, so positional shapes alone cannot construct them.
+        val named = mapOf<String, Any?>(
+            "configPath" to null,
+            "defaultConfig" to null,
+            "id" to targetId,
+            "program" to program,
+            "properties" to emptyMap<String, String?>(),
+            "consoleLogLevel" to Level.INFO,
+            "fileLogLevel" to Level.INFO,
+            "tableName" to null,
+            "skipDbWrite" to true,
+        ).let { base ->
+            if (DatabaseClient.global != null) base + ("dbClient" to DatabaseClient.global) else base
+        }
+        val primary = clazz.kotlin.primaryConstructor
+        if (primary != null && primary.parameters.all { it.name in named }) {
+            primary.isAccessible = true
+            val module = primary.call(*primary.parameters.map { named[it.name] }.toTypedArray()) as AkibaModule
+            module.skipDbWrite = true
+            spec.config?.let { values -> applyConfig(module, clazz, values) }
+            return module
         }
         val shapes = listOf(
             arrayOf<Class<*>>(Int::class.javaPrimitiveType!!, Program::class.java,
@@ -426,8 +454,8 @@ class CliPlanRuntime(
         for (types in shapes) {
             val constructor = runCatching { clazz.getDeclaredConstructor(*types) }.getOrNull() ?: continue
             constructor.isAccessible = true
-            val args = if (types.size == 5) arrayOf<Any?>(-1, program, Level.INFO, Level.INFO, null)
-                       else arrayOf<Any?>(-1, program)
+            val args = if (types.size == 5) arrayOf<Any?>(targetId, program, Level.INFO, Level.INFO, null)
+                       else arrayOf<Any?>(targetId, program)
             val module = constructor.newInstance(*args) as AkibaModule
             module.skipDbWrite = true
             spec.config?.let { values -> applyConfig(module, clazz, values) }

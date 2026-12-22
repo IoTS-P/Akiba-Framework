@@ -91,7 +91,6 @@ class StrategyContext(
     val sessionId: String?,
     val systemPrompt: String?,
     val maxIterations: Int,
-    val enrichSystemPromptWithMemory: Boolean,
     val auditToolCalls: Boolean,
     val logger: org.apache.logging.log4j.Logger = LogManager.getLogger(StrategyContext::class.java),
     val transcript: AgentTranscriptWriter? = null,
@@ -238,16 +237,9 @@ class StrategyContext(
      */
     suspend fun callLLM(systemPrompt: String): ChatCompletion? = transport.callLLM(systemPrompt)
 
-    /** Build the effective system prompt with optional memory enrichment. */
+    /** Build the effective system prompt. */
     fun buildEffectiveSystemPrompt(extraInject: String? = null): String {
         var base = systemPrompt ?: ""
-
-        if (enrichSystemPromptWithMemory && memoryManager != null) {
-            val memoryContext = memoryManager.contextSummary()
-            if (memoryContext.isNotBlank()) {
-                base = "$base\n\n## Relevant Memories\n$memoryContext"
-            }
-        }
 
         if (!extraInject.isNullOrBlank()) {
             base = "$base\n\n$extraInject"
@@ -445,7 +437,11 @@ class StrategyContext(
                 senderSessionId = "system",
                 recipientSessionId = owner,
                 kind = "note",
-                subject = "background tool finished: ${task.toolName}",
+                subject = if (task.status == BackgroundToolTask.CANCELLED) {
+                    "background tool cancelled: ${task.toolName}"
+                } else {
+                    "background tool finished: ${task.toolName}"
+                },
                 body = body,
             )
         } catch (e: Exception) {
@@ -454,7 +450,9 @@ class StrategyContext(
                 owner, task.toolName, e.message,
             )
         }
-        requestBackgroundWake(owner, task)
+        // Stopping a task is a user action, not news that should start another model turn:
+        // keep the mailbox note for the next message instead of waking a parked session.
+        if (task.status != BackgroundToolTask.CANCELLED) requestBackgroundWake(owner, task)
     }
 
     /**

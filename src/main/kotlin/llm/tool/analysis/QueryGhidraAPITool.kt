@@ -3,10 +3,8 @@ package org.iotsplab.akiba.llm.tool.analysis
 import com.fasterxml.jackson.databind.ObjectMapper
 import java.io.BufferedInputStream
 import java.io.IOException
-import java.net.URI
 import java.nio.file.Files
 import java.nio.file.Path
-import java.nio.file.StandardCopyOption
 import java.util.zip.ZipInputStream
 import kotlin.io.path.exists
 import kotlin.io.path.isDirectory
@@ -31,22 +29,15 @@ object GhidraDocsManager {
     private val BUNDLED_DOCS_ZIP: Path? =
         System.getenv("AKIBA_GHIDRA_DOCS_ZIP")?.takeIf { it.isNotBlank() }?.let { Path.of(it) }
 
-    /** URL of the official Ghidra release zip (pinned, since version cadence is low). */
-    private const val GHIDRA_RELEASE_URL =
-        "https://github.com/NationalSecurityAgency/ghidra/releases/download/" +
-        "Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip"
-
     /** Base directory under user home for Akiba data. */
     private val AKIBA_HOME: Path = Path.of(System.getProperty("user.home"), ".akiba")
-
-    /** Where the full Ghidra release is unpacked. */
-    private val GHIDRA_DIR: Path = AKIBA_HOME.resolve("ghidra")
 
     /** Where the Ghidra API javadoc is unpacked (resolveDocsRoot returns this). */
     private val DOCS_DIR: Path = AKIBA_HOME.resolve("docs")
 
-    /** Top-level directory name inside the release zip. */
-    private const val RELEASE_TOP_DIR = "ghidra_12.2_PUBLIC"
+    /** Path of the javadoc zip shipped with the deployment. */
+    private val BUNDLED_DOCS_PATH: Path =
+        BUNDLED_DOCS_ZIP ?: Path.of("/home/akiba/akiba_docs/GhidraAPI_javadoc.zip")
 
     /**
      * Name of the directory under [DOCS_DIR] that holds the Ghidra API
@@ -66,9 +57,9 @@ object GhidraDocsManager {
     @Volatile
     private var memberIndex: List<MemberEntry>? = null
 
-    /** Whether we already attempted to download/extract the docs in this process. */
+    /** Members grouped by `package + class`; avoids scanning the whole index per class. */
     @Volatile
-    private var setupAttempted: Boolean = false
+    private var membersByClass: Map<String, List<MemberEntry>>? = null
 
     data class TypeEntry(val pkg: String, val className: String)
     data class MemberEntry(val pkg: String, val className: String, val memberName: String)
@@ -103,130 +94,39 @@ object GhidraDocsManager {
 /**
  * Make sure the Ghidra API docs are available on disk.
  *
- * Idempotent and executed only when needed: downloads the pinned release zip
- * into `~/.akiba/ghidra/` (skipped when the release directory already exists),
- * extracts it, then extracts the API javadoc zip into `~/.akiba/docs/`.
- * The javadoc's top-level `api/` directory is renamed to `ghidra_api_<version>/`
- * so other documentation can live alongside it.
+ * The javadoc zip is prepared at image build time (see
+ * `dockerfile_needed/prepare_ghidra_docs.sh`). If it is present, it is
+ * extracted into `~/.akiba/docs/` once. A missing zip is reported immediately:
+ * downloading the full Ghidra release here used to block the tool call for
+ * minutes and made every later query wait on the same lock.
  *
  * @return null on success, or an error message describing the failure.
  */
     @Synchronized
     fun ensureDocsAvailable(): String? {
         if (isDocsAvailable()) return null
-        if (setupAttempted && !isDocsAvailable()) {
-            // Avoid endless retries within one process if a previous attempt failed.
-            return "Ghidra API docs are not available at '${resolveDocsRoot()}' " +
-                "(automatic setup previously failed in this process)."
+
+        val bundled = BUNDLED_DOCS_PATH
+        if (!Files.exists(bundled)) {
+            return "Ghidra API docs are not installed at '${resolveDocsRoot()}' " +
+                "(missing javadoc archive '$bundled'). The image must ship " +
+                "docs/GhidraAPI_javadoc.zip, prepared by dockerfile_needed/prepare_ghidra_docs.sh."
         }
-        setupAttempted = true
+        if (!isReadableZip(bundled)) {
+            return "Ghidra API javadoc archive is not a readable zip: '$bundled'."
+        }
 
         return try {
-            Files.createDirectories(GHIDRA_DIR)
             Files.createDirectories(DOCS_DIR)
-
-            // A prebuilt javadoc zip ships with the deployment: taking it avoids pulling the
-            // whole Ghidra release (hundreds of megabytes) for one file inside it.
-            val bundled = BUNDLED_DOCS_ZIP
-                ?: Path.of("/home/akiba/akiba_docs/GhidraAPI_javadoc.zip")
-            if (Files.exists(bundled) && isReadableZip(bundled)) {
-                extractZip(bundled, DOCS_DIR, renameTopLevelDir = GHIDRA_API_DIR_NAME)
-                return if (isDocsAvailable()) null else
-                    "Extracted bundled API docs but '${resolveDocsRoot().resolve("type-search-index.js")}' is still missing."
-            }
-
-            val releaseRoot = GHIDRA_DIR.resolve(RELEASE_TOP_DIR)
-            if (!releaseRoot.exists()) {
-                val zipPath = GHIDRA_DIR.resolve("ghidra_release.zip")
-                // A download that died half-way leaves a truncated archive whose
-                // header still looks fine, so the next start reused it and died
-                // in ZipInputStream with "Unexpected end of ZLIB input stream".
-                if (Files.exists(zipPath) && !isReadableZip(zipPath)) {
-                    Files.deleteIfExists(zipPath)
-                }
-                if (!Files.exists(zipPath)) {
-                    downloadFile(GHIDRA_RELEASE_URL, zipPath)
-                }
-                if (!isReadableZip(zipPath)) {
-                    Files.deleteIfExists(zipPath)
-                    throw IOException("downloaded Ghidra release is not a readable zip: $zipPath")
-                }
-                try {
-                    extractZip(zipPath, GHIDRA_DIR)
-                } catch (e: Throwable) {
-                    // A half-extracted tree would make the next start skip the
-                    // download and fail again on a missing docs directory.
-                    runCatching { deleteRecursively(releaseRoot) }
-                    throw e
-                }
-                // Best-effort cleanup of the (large) release zip after extraction.
-                try { Files.deleteIfExists(zipPath) } catch (_: Exception) {}
-            }
-
-            if (!releaseRoot.exists() || !releaseRoot.isDirectory()) {
-                return "Ghidra release was extracted, but expected directory not found: $releaseRoot"
-            }
-
-            // Locate the API javadoc zip under <release>/docs/
-            val docsSrc = releaseRoot.resolve("docs")
-            if (!docsSrc.exists() || !docsSrc.isDirectory()) {
-                return "Ghidra release does not contain a 'docs' directory at $docsSrc"
-            }
-
-            val apiZip = docsSrc.resolve("GhidraAPI_javadoc.zip").let {
-                if (it.exists()) it else return "Could not locate the Ghidra API javadoc zip under $docsSrc"
-            }
-
             // The javadoc zip wraps everything in a top-level `api/` directory;
             // rewrite it to `ghidra_api_<version>/` so DOCS_DIR can host
             // additional doc sets in the future without colliding.
-            extractZip(apiZip, DOCS_DIR, renameTopLevelDir = GHIDRA_API_DIR_NAME)
-
-            if (!isDocsAvailable()) {
-                "Extracted API docs but '${resolveDocsRoot().resolve("type-search-index.js")}' is still missing."
-            } else {
-                null
-            }
+            extractZip(bundled, DOCS_DIR, renameTopLevelDir = GHIDRA_API_DIR_NAME)
+            if (isDocsAvailable()) null else
+                "Extracted API docs from '$bundled' but " +
+                    "'${resolveDocsRoot().resolve("type-search-index.js")}' is still missing."
         } catch (e: Exception) {
             "Failed to set up Ghidra API docs: ${e.javaClass.simpleName}: ${e.message}"
-        }
-    }
-
-    /** Download a file from [url] to [target], following redirects. */
-    private fun downloadFile(url: String, target: Path) {
-        var current: String = url
-        var redirects = 0
-        while (true) {
-            val conn = (URI(current).toURL().openConnection() as java.net.HttpURLConnection).apply {
-                instanceFollowRedirects = true
-                connectTimeout = 30_000
-                readTimeout = 120_000
-                setRequestProperty("User-Agent", "Akiba-GhidraDocsManager")
-            }
-            val code = conn.responseCode
-            if (code in 300..399 && redirects < 5) {
-                val loc = conn.getHeaderField("Location")
-                conn.disconnect()
-                if (loc.isNullOrBlank()) throw IOException("Redirect with no Location header (HTTP $code)")
-                current = loc
-                redirects++
-                continue
-            }
-            if (code !in 200..299) {
-                conn.disconnect()
-                throw IOException("HTTP $code while downloading $current")
-            }
-            // Download beside the target and move it into place only once the
-            // whole body arrived, so an interrupted transfer can never be
-            // mistaken for a complete archive.
-            Files.createDirectories(target.parent)
-            val partial = target.resolveSibling("${target.fileName}.part")
-            BufferedInputStream(conn.inputStream).use { input ->
-                Files.copy(input, partial, StandardCopyOption.REPLACE_EXISTING)
-            }
-            Files.move(partial, target, StandardCopyOption.REPLACE_EXISTING)
-            conn.disconnect()
-            return
         }
     }
 
@@ -237,14 +137,6 @@ object GhidraDocsManager {
         } catch (_: Exception) {
             false
         }
-
-    /** Delete a directory tree without letting a stubborn entry abort setup. */
-    private fun deleteRecursively(dir: Path) {
-        if (!Files.exists(dir)) return
-        Files.walk(dir).sorted(Comparator.reverseOrder()).use { paths ->
-            paths.forEach { runCatching { Files.deleteIfExists(it) } }
-        }
-    }
 
     /**
      * Extract a zip file [zipFile] into [destDir]. Includes basic
@@ -374,6 +266,15 @@ object GhidraDocsManager {
         return result
     }
 
+    /** Members grouped by `package + class` so per-class lookups do not rescan the index. */
+    @Synchronized
+    private fun loadMembersByClass(): Map<String, List<MemberEntry>> {
+        membersByClass?.let { return it }
+        val grouped = loadMemberIndex().groupBy { it.pkg + "\u0000" + it.className }
+        membersByClass = grouped
+        return grouped
+    }
+
     /**
      * Extract JSON array string from a javadoc JS file.
      * Input:  `typeSearchIndex = [{...},...];updateSearchResults();`
@@ -455,6 +356,7 @@ object GhidraDocsManager {
     private fun searchAPIMultipleKeywords(keywords: List<String>, maxResults: Int): String {
         val typeEntries = loadTypeIndex()
         val memberEntries = loadMemberIndex()
+        val membersByClass = loadMembersByClass()
         val ranked = LinkedHashMap<String, RankedApiResult>()
         val matchedKeywords = mutableSetOf<String>()
 
@@ -473,8 +375,8 @@ object GhidraDocsManager {
                     entry.className.startsWith(keyword, ignoreCase = true) -> "prefix class"
                     else -> "contains class"
                 }
-                val members = memberEntries
-                    .filter { it.pkg == entry.pkg && it.className == entry.className }
+                val members = membersByClass[entry.pkg + "\u0000" + entry.className]
+                    .orEmpty()
                     .map { it.memberName }
                     .distinct()
                 val detail = if (members.isNotEmpty()) {
@@ -582,6 +484,7 @@ object GhidraDocsManager {
 
         // 2. Search member index
         val memberEntries = loadMemberIndex()
+        val membersByClass = loadMembersByClass()
 
         // For exact class matches: show the class and ALL its members immediately below
         if (exactClassMatches.isNotEmpty()) {
@@ -591,9 +494,7 @@ object GhidraDocsManager {
                 results.add("  $fqn")
 
                 // Find all members belonging to this exact class
-                val classMembers = memberEntries.filter {
-                    it.className == entry.className && it.pkg == entry.pkg
-                }
+                val classMembers = membersByClass[entry.pkg + "\u0000" + entry.className].orEmpty()
                 if (classMembers.isNotEmpty()) {
                     results.add("    Members (${classMembers.size}):")
                     classMembers.take(50).forEach { m ->
@@ -754,11 +655,12 @@ object GhidraDocsManager {
                 .redirectErrorStream(true)
                 .start()
 
-            val line = process.inputStream.bufferedReader()
-                .lines()
-                .findFirst()
-                .orElse(null)
-
+            // Stop the producer as soon as the line we need arrives; otherwise a
+            // second match can leave `find` blocked on a full pipe while we waitFor().
+            val line = process.inputStream.bufferedReader().use { reader ->
+                reader.readLine()
+            }
+            process.destroyForcibly()
             process.waitFor()
 
             if (line != null) Path.of(line) else null
@@ -904,11 +806,13 @@ object GhidraDocsManager {
                 .redirectErrorStream(true)
                 .start()
 
-            val output = process.inputStream.bufferedReader()
-                .lines()
-                .limit(maxLines.toLong())
-                .toList()
-
+            val output = mutableListOf<String>()
+            process.inputStream.bufferedReader().useLines { lines ->
+                lines.take(maxLines).forEach { output.add(it) }
+            }
+            // We stop reading at maxLines, so the grep may still be writing the
+            // rest of its matches; kill it before waiting to avoid a pipe deadlock.
+            process.destroyForcibly()
             process.waitFor()
             output
         } catch (_: Exception) {

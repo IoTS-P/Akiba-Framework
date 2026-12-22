@@ -121,8 +121,12 @@ private fun resolveAndValidateWorkspacePath(
             val realWorkspaceRoot = workspaceRoot.toRealPath()
             val frameworkSources = allowFrameworkSources &&
                 WorkspacePaths.isFrameworkSourcesPath(workspaceRoot, resolved)
+            val programWorkspace = WorkspacePaths.isProgramWorkspacePath(
+                workspaceRoot, resolved, parent.programWorkspaceRoot
+            )
             if (!realPath.startsWith(realWorkspaceRoot) &&
-                !frameworkSources && !isLinkedBinary(parent, resolved, realPath)) return null
+                !frameworkSources && !isLinkedBinary(parent, resolved, realPath) &&
+                !programWorkspace) return null
         } catch (e: Exception) {
             swallowedLog.warn("resolveAndValidateWorkspacePath: {}", e.message)
             return null
@@ -148,6 +152,13 @@ private fun isLinkedBinary(parent: AkibaModule, resolved: Path, realPath: Path):
         swallowedLog.warn("isLinkedBinary: {}", e.message)
         false
     }
+}
+
+/** True when [path] is the managed `program-workspace` link at the workspace root itself. */
+private fun isProgramWorkspaceLink(parent: AkibaModule, path: Path): Boolean {
+    val root = parent.workspaceDir.normalize()
+    val link = root.resolve(WorkspacePaths.PROGRAM_WORKSPACE_LINK).normalize()
+    return path.normalize() == link
 }
 
 /**
@@ -205,7 +216,8 @@ private fun resolvePathWithBoundary(parent: AkibaModule, rawPath: String): Resol
             val realPath = resolved.toRealPath()
             val realWorkspaceRoot = workspaceRoot.toRealPath()
             inside = realPath.startsWith(realWorkspaceRoot) ||
-                WorkspacePaths.isFrameworkSourcesPath(workspaceRoot, resolved)
+                WorkspacePaths.isFrameworkSourcesPath(workspaceRoot, resolved) ||
+                WorkspacePaths.isProgramWorkspacePath(workspaceRoot, resolved, parent.programWorkspaceRoot)
         } catch (e: Exception) {
             swallowedLog.warn("resolvePathWithBoundary: {}", e.message)
             return null
@@ -597,6 +609,13 @@ private fun WriteWorkspaceFileTool(parent: AkibaModule): Tool = Tool(
             "path" to pathStr
         ))
     }
+    if (isProgramWorkspaceLink(parent, resolvedPath)) {
+        return@Tool wsMapper.writeValueAsString(mapOf(
+            "success" to false,
+            "error" to "program-workspace is a link to the current program's shared workspace; write to a path inside it.",
+            "path" to pathStr
+        ))
+    }
 
     // ---- Mode 3: local str_replace edit ----
     if (oldString != null) {
@@ -801,12 +820,17 @@ private fun ListWorkspaceDirTool(parent: AkibaModule): Tool = Tool(
     }
 
     try {
+        // `walkFileTree` does not descend into a symlink used as its start path. The
+        // program-workspace link is a directory link, so list the real directory behind it.
+        val listingRoot = if (Files.isSymbolicLink(resolvedPath)) {
+            runCatching { resolvedPath.toRealPath() }.getOrDefault(resolvedPath)
+        } else resolvedPath
         val entries = mutableListOf<Map<String, Any?>>()
 
         if (recursive) {
-            Files.walkFileTree(resolvedPath, object : SimpleFileVisitor<Path>() {
+            Files.walkFileTree(listingRoot, object : SimpleFileVisitor<Path>() {
                 override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-                    val relPath = resolvedPath.relativize(file).toString()
+                    val relPath = listingRoot.relativize(file).toString()
                     entries.add(mapOf(
                         "path" to relPath,
                         "name" to file.fileName.toString(),
@@ -817,8 +841,8 @@ private fun ListWorkspaceDirTool(parent: AkibaModule): Tool = Tool(
                 }
 
                 override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
-                    if (dir != resolvedPath) {
-                        val relPath = resolvedPath.relativize(dir).toString()
+                    if (dir != listingRoot) {
+                        val relPath = listingRoot.relativize(dir).toString()
                         entries.add(mapOf(
                             "path" to relPath,
                             "name" to dir.fileName.toString(),
@@ -829,7 +853,7 @@ private fun ListWorkspaceDirTool(parent: AkibaModule): Tool = Tool(
                 }
             })
         } else {
-            Files.list(resolvedPath).use { stream ->
+            Files.list(listingRoot).use { stream ->
                 stream.forEach { entry ->
                     val isDir = Files.isDirectory(entry)
                     val size = if (!isDir) {
@@ -905,6 +929,13 @@ private fun CreateWorkspaceDirTool(parent: AkibaModule): Tool = Tool(
             "error" to "Invalid or unsafe path: '$pathStr'. Only relative paths within the workspace are allowed.",
             "workspaceDir" to parent.workspaceDir.toString()
         ))
+    if (isProgramWorkspaceLink(parent, resolvedPath)) {
+        return@Tool wsMapper.writeValueAsString(mapOf(
+            "success" to false,
+            "error" to "program-workspace is managed by Akiba and cannot be created or replaced.",
+            "path" to pathStr
+        ))
+    }
 
     try {
         Files.createDirectories(resolvedPath)
@@ -975,6 +1006,14 @@ private fun MoveWorkspaceFileTool(parent: AkibaModule): Tool = Tool(
             "error" to "Invalid or unsafe destination path: '$destStr'. Only relative paths within the workspace are allowed.",
             "workspaceDir" to parent.workspaceDir.toString()
         ))
+    if (isProgramWorkspaceLink(parent, resolvedSource) || isProgramWorkspaceLink(parent, resolvedDest)) {
+        return@Tool wsMapper.writeValueAsString(mapOf(
+            "success" to false,
+            "error" to "program-workspace is managed by Akiba and cannot be moved or replaced.",
+            "sourcePath" to sourceStr,
+            "destinationPath" to destStr
+        ))
+    }
 
     if (!Files.exists(resolvedSource)) {
         return@Tool wsMapper.writeValueAsString(mapOf(
@@ -1060,6 +1099,12 @@ private fun DeleteWorkspaceFileTool(parent: AkibaModule): Tool = Tool(
         return@Tool wsMapper.writeValueAsString(mapOf(
             "success" to false,
             "error" to "Cannot delete the workspace root directory."
+        ))
+    }
+    if (isProgramWorkspaceLink(parent, resolvedPath)) {
+        return@Tool wsMapper.writeValueAsString(mapOf(
+            "success" to false,
+            "error" to "program-workspace is managed by Akiba and cannot be deleted."
         ))
     }
 
@@ -1225,6 +1270,23 @@ private fun GrepWorkspaceTool(parent: AkibaModule): Tool = Tool(
     }
 
     val workspaceRoot = parent.workspaceDir.normalize()
+    val programLinkRoot = workspaceRoot.resolve(WorkspacePaths.PROGRAM_WORKSPACE_LINK).normalize()
+    val viaProgramLink = resolvedPath.normalize().startsWith(programLinkRoot)
+    val walkRoot = if (viaProgramLink) {
+        runCatching { resolvedPath.toRealPath() }.getOrDefault(resolvedPath)
+    } else resolvedPath
+    val realProgramLinkRoot = if (viaProgramLink) {
+        runCatching { programLinkRoot.toRealPath() }.getOrNull()
+    } else null
+    fun displayPath(file: Path): String {
+        if (viaProgramLink && realProgramLinkRoot != null) {
+            val suffix = runCatching { realProgramLinkRoot.relativize(file).toString() }
+                .getOrElse { file.fileName.toString() }
+            return "${WorkspacePaths.PROGRAM_WORKSPACE_LINK}/$suffix"
+        }
+        return runCatching { workspaceRoot.relativize(file.normalize()).pathString }
+            .getOrElse { file.pathString }
+    }
     val matches = mutableListOf<Map<String, Any?>>()
     var filesSearched = 0
     var filesSkipped = 0
@@ -1262,7 +1324,7 @@ private fun GrepWorkspaceTool(parent: AkibaModule): Tool = Tool(
 
         try {
             val content = Files.readString(file, Charset.defaultCharset())
-            val relPath = workspaceRoot.relativize(file.normalize()).pathString
+            val relPath = displayPath(file)
 
             content.lineSequence().forEachIndexed { idx, line ->
                 if (truncated) return@forEachIndexed
@@ -1288,11 +1350,12 @@ private fun GrepWorkspaceTool(parent: AkibaModule): Tool = Tool(
 
     try {
         if (Files.isRegularFile(resolvedPath)) {
-            // Single-file mode: grep the file directly
-            grepFile(resolvedPath)
+            // Single-file mode: grep the file directly. Through the program-workspace
+            // link use the real path so reported paths stay under program-workspace/.
+            grepFile(if (viaProgramLink) walkRoot else resolvedPath)
         } else {
             // Directory mode: walk recursively
-            Files.walkFileTree(resolvedPath, object : SimpleFileVisitor<Path>() {
+            Files.walkFileTree(walkRoot, object : SimpleFileVisitor<Path>() {
                 override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
                     grepFile(file)
                     return if (truncated) FileVisitResult.TERMINATE else FileVisitResult.CONTINUE

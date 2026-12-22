@@ -55,7 +55,6 @@ class AgentStrategyBackgroundToolTest {
         sessionId = sessionId,
         systemPrompt = "system",
         maxIterations = 3,
-        enrichSystemPromptWithMemory = false,
         auditToolCalls = false,
     )
 

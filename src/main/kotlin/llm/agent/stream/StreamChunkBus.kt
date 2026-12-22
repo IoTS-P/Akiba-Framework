@@ -104,7 +104,15 @@ object StreamChunkBus {
         synchronized(hist.lock) {
             val isText = chunk.kind == KIND_TEXT
             // Tool events ride the same stream but never start or update a
-            // generation: their payload is not answer text.
+            // generation: their payload is not answer text.  An LLM call ends
+            // with `done` before its tool calls run, so a tool event reopens
+            // the turn: the UI must keep showing the tool (and polling for the
+            // following generation) instead of treating the stream as finished.
+            val isToolEvent = chunk.kind == KIND_TOOL_START || chunk.kind == KIND_TOOL_END
+            if (isToolEvent) {
+                hist.done = false
+                hist.error = null
+            }
             val implicitStart = isText && chunk.delta.isNotEmpty() && chunk.chunkCount <= 1
             if (chunk.newGeneration || (!hist.generationExplicit && implicitStart)) {
                 // New LLM generation — drop the previous one's text, but keep its tool

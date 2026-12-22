@@ -112,7 +112,7 @@ private suspend fun ApplicationCall.makeDirectory(daemonHost: String, daemonPort
     val target = WorkspacePaths.resolveInside(root, request.queryParameters["path"].orEmpty())
         ?: return respond(HttpStatusCode.BadRequest, mapOf("error" to "Path escapes the workspace"))
     if (isReservedRootTarget(root, target)) {
-        return respond(HttpStatusCode.BadRequest, mapOf("error" to "'binary' is reserved by Akiba"))
+        return respond(HttpStatusCode.BadRequest, mapOf("error" to "That name is reserved by Akiba"))
     }
     val existed = Files.exists(target)
     Files.createDirectories(target)
@@ -171,7 +171,7 @@ private suspend fun ApplicationCall.writeFile(daemonHost: String, daemonPort: In
     val target = WorkspacePaths.resolveInside(root, request.queryParameters["path"].orEmpty())
         ?: return respond(HttpStatusCode.BadRequest, mapOf("error" to "Path escapes the workspace"))
     if (isReservedRootTarget(root, target)) {
-        return respond(HttpStatusCode.BadRequest, mapOf("error" to "'binary' is reserved by Akiba"))
+        return respond(HttpStatusCode.BadRequest, mapOf("error" to "That name is reserved by Akiba"))
     }
     val body = receiveText()
     Files.createDirectories(target.parent)
@@ -253,7 +253,7 @@ private suspend fun ApplicationCall.deleteEntry(daemonHost: String, daemonPort: 
     val target = WorkspacePaths.resolveInside(root, request.queryParameters["path"].orEmpty())
         ?: return respond(HttpStatusCode.BadRequest, mapOf("error" to "Path escapes the workspace"))
     if (isReservedRootTarget(root, target)) {
-        return respond(HttpStatusCode.BadRequest, mapOf("error" to "'binary' is reserved by Akiba"))
+        return respond(HttpStatusCode.BadRequest, mapOf("error" to "That name is reserved by Akiba"))
     }
     if (target.normalize() == root.normalize()) {
         return respond(HttpStatusCode.BadRequest, mapOf("error" to "Refusing to delete the workspace root"))
@@ -328,7 +328,7 @@ private suspend fun ApplicationCall.scopeRoot(daemonHost: String, daemonPort: In
             return null
         }
         val root = WorkspacePaths.sessionRoot(
-            ConfigManager.mainConf.workspaceRoot, session.projectName ?: "default", sessionId,
+            workspaceRootFor(instance).toString(), session.projectName ?: "default", sessionId,
         )
         Files.createDirectories(root)
         return root
@@ -340,7 +340,8 @@ private suspend fun ApplicationCall.scopeRoot(daemonHost: String, daemonPort: In
         respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing project or program"))
         return null
     }
-    val root = WorkspacePaths.programRoot(ConfigManager.mainConf.workspaceRoot, project, programPath)
+    val instance = requireInstanceHeader() ?: return null
+    val root = WorkspacePaths.programRoot(workspaceRootFor(instance).toString(), project, programPath)
     Files.createDirectories(root)
     return root
 }

@@ -167,10 +167,10 @@ internal fun Route.agentSessionRoutes(daemonHost: String, daemonPort: Int) {
         val instance = call.requireInstanceHeader() ?: return@post
         val req = runCatching { call.receive<CreateAgentSessionRequest>() }
             .getOrDefault(CreateAgentSessionRequest())
-        val projectDirectory = call.currentUserProjectDirectory()
+        val projectDirectory = ghidraProjectsRootFor(instance)
         // The index is keyed by absolute path and the Projects routes resolve the
         // same root, so both sides must name the project the same way.
-        val indexRoot = call.currentUserGhidraProjectsRoot()
+        val indexRoot = projectDirectory
         try {
             val info = withDaemonSession(daemonHost, daemonPort, instance) { dbClient ->
                 val agentDbClient = AgentDatabaseClient(dbClient)
@@ -184,27 +184,42 @@ internal fun Route.agentSessionRoutes(daemonHost: String, daemonPort: Int) {
                 val resolvedProjectName: String?
                 val createNewProject: Boolean
 
+                // A project can already be held by its resident worker. Creating a session for
+                // it does not need to open the project here; only a missing project or a
+                // create-new request needs the open attempt to succeed.
+                fun openProjectForSession(name: String, createNew: Boolean): Boolean {
+                    return try {
+                        WorkspaceManager.openOrCreateInteractiveProject(name, createNew, projectDirectory)
+                        WorkspaceManager.releaseActiveProject()
+                        true
+                    } catch (e: Exception) {
+                        val lockFailure = generateSequence<Throwable>(e) { it.cause }.any {
+                            it.javaClass.simpleName.contains("LockException") ||
+                                it.javaClass.simpleName.contains("FileInUseException") ||
+                                it.message?.contains("Unable to lock project", ignoreCase = true) == true
+                        }
+                        val exists = java.nio.file.Files.exists(indexRoot.resolve("$name.gpr")) &&
+                            java.nio.file.Files.isDirectory(indexRoot.resolve("$name.rep"))
+                        if (createNew || !lockFailure || !exists) throw e
+                        false
+                    }
+                }
+
                 if (req.binaryId != null) {
                     val name = req.projectName?.takeIf { it.isNotBlank() }
                         ?: "agent-${req.binaryId}-${System.currentTimeMillis()}"
                     resolvedProjectName = name
                     createNewProject = req.projectMode != "existing"
-                    WorkspaceManager.openOrCreateInteractiveProject(name, createNewProject, projectDirectory)
-                    // Only create/validate here. Holding the project would lock the
-                    // worker out of the very project this session is about to use.
-                    WorkspaceManager.releaseActiveProject()
+                    val opened = openProjectForSession(name, createNewProject)
                     // Closed again, so its tree can be read and indexed for the browser.
-                    ProjectIndex.refresh(name, indexRoot)
+                    if (opened) ProjectIndex.refresh(name, indexRoot)
                 } else if (req.projectName != null && req.projectName.isNotBlank()) {
                     resolvedProjectName = req.projectName
                     createNewProject = req.projectMode == "new"
-                    // Open the existing project so the first chat turn can
-                    // access the requested program.
-                    WorkspaceManager.openOrCreateInteractiveProject(
-                        req.projectName, createNewProject, projectDirectory
-                    )
-                    WorkspaceManager.releaseActiveProject()
-                    ProjectIndex.refresh(req.projectName, indexRoot)
+                    // Open the existing project so the first chat turn can access it, unless
+                    // its worker already holds it.
+                    val opened = openProjectForSession(req.projectName, createNewProject)
+                    if (opened) ProjectIndex.refresh(req.projectName, indexRoot)
                 } else {
                     resolvedProjectName = null
                     createNewProject = false
@@ -265,7 +280,7 @@ internal fun Route.agentSessionRoutes(daemonHost: String, daemonPort: Int) {
             }
             val entries = withContext(Dispatchers.IO) {
                 runCatching {
-                    ProjectIndex.entries(project, call.currentUserGhidraProjectsRoot())
+                    ProjectIndex.entries(project, ghidraProjectsRootFor(instance))
                 }.getOrDefault(emptyList())
             }
             val (bound, used) = describePrograms(
@@ -354,7 +369,7 @@ internal fun Route.agentSessionRoutes(daemonHost: String, daemonPort: Int) {
                 ).contextLength
             }
             call.respond(mapOf(
-                "messages" to enrichLegacyToolOutputs(filtered, sessionInfo.projectName, id),
+                "messages" to enrichLegacyToolOutputs(filtered, sessionInfo.projectName, id, instance),
                 "totalInputTokens" to totalInput,
                 "totalOutputTokens" to totalOutput,
                 "lastInputTokens" to lastInputTokens,
@@ -719,11 +734,12 @@ private fun enrichLegacyToolOutputs(
     messages: List<AgentDatabaseClient.MessageInfo>,
     projectName: String?,
     sessionId: String,
+    instance: String,
 ): List<AgentMessageResponse> {
     val ref = Regex("^\\[tool output saved to (.+)]$")
     val root by lazy {
         org.iotsplab.akiba.managers.WorkspacePaths.sessionRoot(
-            org.iotsplab.akiba.managers.ConfigManager.mainConf.workspaceRoot,
+            workspaceRootFor(instance).toString(),
             projectName ?: "manual-agent-${sessionId.take(8)}",
             sessionId,
         )
